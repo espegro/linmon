@@ -439,6 +439,20 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
         break;
     }
 
+    case EVENT_FD_WRITE: {
+        if (!global_config.monitor_files)
+            return 0;
+        if (data_sz < sizeof(struct file_event)) {
+            fprintf(stderr, "Invalid file write event size: %zu\n", data_sz);
+            return 0;
+        }
+        struct file_event *e = data;
+        if (!filter_should_log_process(e->comm))
+            return 0;
+        logger_log_file_event(e);
+        break;
+    }
+
     case EVENT_NET_CONNECT_TCP:
     case EVENT_NET_ACCEPT_TCP: {
         // Check if TCP monitoring is enabled
@@ -458,7 +472,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
         break;
     }
 
-    case EVENT_NET_SEND_UDP: {
+    case EVENT_NET_SEND_UDP:
+    case EVENT_NET_RECV_UDP: {
         // Check if UDP monitoring is enabled
         if (!global_config.monitor_udp)
             return 0;
@@ -836,6 +851,31 @@ static int attach_bpf_programs(struct linmon_bpf *skel)
     if (!link) optional_failed_count++; else attached_count++;
 
     link = attach_prog_with_fallback(
+        skel->progs.handle_open_tp, skel->progs.handle_open_kp,
+        "Legacy file open monitoring");
+    if (!link) optional_failed_count++; else attached_count++;
+    link = attach_prog_with_fallback(
+        skel->progs.handle_creat_tp, skel->progs.handle_creat_kp,
+        "Legacy file create monitoring");
+    if (!link) optional_failed_count++; else attached_count++;
+
+    link = attach_prog_with_fallback(
+        skel->progs.handle_write_enter_tp,
+        skel->progs.handle_write_enter_kp,
+        "File write result monitoring (write)");
+    if (!link) failed_count++; else attached_count++;
+    link = bpf_program__attach(skel->progs.handle_write_exit_tp);
+    if (libbpf_get_error(link)) failed_count++; else attached_count++;
+
+    link = attach_prog_with_fallback(
+        skel->progs.handle_pwrite64_enter_tp,
+        skel->progs.handle_pwrite64_enter_kp,
+        "File write result monitoring (pwrite64)");
+    if (!link) optional_failed_count++; else attached_count++;
+    link = bpf_program__attach(skel->progs.handle_pwrite64_exit_tp);
+    if (libbpf_get_error(link)) optional_failed_count++; else attached_count++;
+
+    link = attach_prog_with_fallback(
         skel->progs.handle_unlinkat_tp,
         skel->progs.handle_unlinkat_kp,
         "File delete monitoring");
@@ -893,6 +933,37 @@ static int attach_bpf_programs(struct linmon_bpf *skel)
         attached_count++;
     }
 
+    link = bpf_program__attach(skel->progs.udp_recvmsg_enter);
+    if (libbpf_get_error(link)) {
+        fprintf(stderr, "  ✗ UDP receive monitoring failed\n");
+        failed_count++;
+    } else {
+        printf("  ✓ UDP receive monitoring\n");
+        attached_count++;
+    }
+    link = bpf_program__attach(skel->progs.udpv6_recvmsg_enter);
+    if (libbpf_get_error(link)) {
+        fprintf(stderr, "  ✗ UDPv6 receive monitoring failed\n");
+        failed_count++;
+    } else {
+        printf("  ✓ UDPv6 receive monitoring\n");
+        attached_count++;
+    }
+    link = bpf_program__attach(skel->progs.udp_recvmsg_exit);
+    if (libbpf_get_error(link)) {
+        fprintf(stderr, "  ✗ UDP receive result monitoring failed\n");
+        failed_count++;
+    } else {
+        attached_count++;
+    }
+    link = bpf_program__attach(skel->progs.udpv6_recvmsg_exit);
+    if (libbpf_get_error(link)) {
+        fprintf(stderr, "  ✗ UDPv6 receive result monitoring failed\n");
+        failed_count++;
+    } else {
+        attached_count++;
+    }
+
     link = bpf_program__attach(skel->progs.vsock_connect_enter);
     if (libbpf_get_error(link)) {
         fprintf(stderr, "  ✗ vsock connect monitoring failed\n");
@@ -931,6 +1002,8 @@ static int attach_bpf_programs(struct linmon_bpf *skel)
         skel->progs.handle_ptrace_kp,
         "Ptrace monitoring (T1055)");
     if (!link) failed_count++; else attached_count++;
+    link = bpf_program__attach(skel->progs.handle_ptrace_exit_tp);
+    if (libbpf_get_error(link)) failed_count++; else attached_count++;
 
     // Security monitoring - finit_module (T1547.006 Kernel Modules)
     link = attach_prog_with_fallback(
@@ -945,6 +1018,10 @@ static int attach_bpf_programs(struct linmon_bpf *skel)
         skel->progs.handle_init_module_kp,
         "Legacy module loading (T1547.006)");
     if (!link) failed_count++; else attached_count++;
+    link = bpf_program__attach(skel->progs.handle_finit_module_exit_tp);
+    if (libbpf_get_error(link)) failed_count++; else attached_count++;
+    link = bpf_program__attach(skel->progs.handle_init_module_exit_tp);
+    if (libbpf_get_error(link)) optional_failed_count++; else attached_count++;
 
     // Security monitoring - memfd_create (T1620 Fileless Malware)
     link = attach_prog_with_fallback(
@@ -980,6 +1057,8 @@ static int attach_bpf_programs(struct linmon_bpf *skel)
         skel->progs.handle_bpf_kp,
         "BPF monitoring (T1014)");
     if (!link) failed_count++; else attached_count++;
+    link = bpf_program__attach(skel->progs.handle_bpf_exit_tp);
+    if (libbpf_get_error(link)) failed_count++; else attached_count++;
 
     // Security monitoring - credential read and LD_PRELOAD (T1003.008, T1574.006)
     link = attach_prog_with_fallback(
@@ -1223,7 +1302,7 @@ int main(int argc, char **argv)
     printf("  Processes: %s\n", global_config.monitor_processes ? "enabled" : "disabled");
     printf("  Files: %s\n", global_config.monitor_files ? "enabled" : "disabled");
     printf("  TCP: %s\n", global_config.monitor_tcp ? "enabled" : "disabled");
-    printf("  UDP: %s\n", global_config.monitor_udp ? "enabled" : "disabled");
+    printf("  UDP send/receive: %s\n", global_config.monitor_udp ? "enabled" : "disabled");
     printf("  Redact sensitive: %s\n", global_config.redact_sensitive ? "yes" : "no");
     printf("  Resolve usernames: %s\n", global_config.resolve_usernames ? "yes" : "no");
     printf("  Hash binaries: %s\n", global_config.hash_binaries ? "yes" : "no");

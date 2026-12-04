@@ -88,6 +88,7 @@ LinMon logs the following event types:
 - `net_connect_tcp` - Outbound TCP connection
 - `net_accept_tcp` - Inbound TCP connection accepted
 - `net_send_udp` - UDP packet sent
+- `net_recv_udp` - Successful UDP receive, with peer/local endpoints and byte count
 - `net_vsock_connect` - vsock (VM/container) connection (requires `monitor_vsock=true`)
 
 **Fields (TCP/UDP)**:
@@ -106,6 +107,11 @@ LinMon logs the following event types:
   "family": 2
 }
 ```
+
+`net_recv_udp` records metadata only; it does not capture payload. Its `saddr`
+and `sport` identify the sender when available, while `daddr` and `dport` identify
+the local socket endpoint. `bytes_received` is the receive syscall's return value.
+`peer_known` is false when the socket/API did not expose a remote endpoint.
 
 **Fields (vsock)**:
 ```json
@@ -127,10 +133,16 @@ LinMon logs the following event types:
 > **Note**: vsock events use CIDs (Context IDs) instead of IP addresses. CID 2 is typically the host, CID 3+ are VMs/containers.
 
 ### File Events
-- `file_open` - File opened
-- `file_create` - File created
-- `file_delete` - File deleted
-- `file_modify` - File modified
+- `file_create`, `file_modify`, `file_delete` - File-operation attempts observed at syscall entry
+- `fd_write` - `write()` or `pwrite64()` returned; includes requested bytes, result, bytes written, and descriptor
+
+`operation_phase: "attempt"` means LinMon observed an operation before the kernel
+returned its result. It does not prove that the operation succeeded. `fd_write`
+is emitted at syscall exit and reports `outcome`, `result` (negative values are
+`-errno`), and `bytes_written`. The descriptor may refer to a regular file, pipe,
+or socket; LinMon does not resolve it to a path. Vectored writes, memory-mapped
+writes, and writes through other syscall interfaces are not covered by `fd_write`.
+Legacy direct `open()` and `creat()` are included in the open-attempt coverage.
 
 **Fields**:
 ```json
@@ -142,7 +154,22 @@ LinMon logs the following event types:
   "username": "alice",
   "comm": "vim",
   "filename": "/home/alice/document.txt",
-  "flags": 577
+  "flags": 577,
+  "operation_phase": "attempt"
+}
+```
+
+Example descriptor-write event:
+```json
+{
+  "type": "fd_write",
+  "pid": 12345,
+  "comm": "app",
+  "fd": 4,
+  "requested_bytes": 128,
+  "result": 128,
+  "bytes_written": 128,
+  "outcome": "success"
 }
 ```
 
@@ -171,6 +198,9 @@ LinMon logs the following event types:
 ### Security Events (MITRE ATT&CK)
 
 LinMon detects various attack techniques mapped to the MITRE ATT&CK framework.
+Syscall-entry detections include `operation_phase: "attempt"`. Ptrace, module
+loading, and BPF events are correlated with syscall exit and include `result`
+and `outcome` (`success` or `failure`).
 
 #### Credential File Access (T1003.008, T1552.004, T1098.004)
 - `security_cred_read` - Suspicious read/write of authentication/authorization files

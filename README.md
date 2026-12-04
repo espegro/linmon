@@ -446,8 +446,10 @@ jq 'select(.sid == 1000)' /var/log/linmon/events.json
 - `process_exec`, `process_exit` - Process execution and termination
 - `net_connect_tcp`, `net_accept_tcp` - TCP connections
 - `net_send_udp` - UDP traffic
+- `net_recv_udp` - Incoming UDP metadata and received byte count (no payload)
 - `net_vsock_connect` - vsock (VM/container) communication
-- `file_create`, `file_delete`, `file_modify` - File operations
+- `file_create`, `file_delete`, `file_modify` - File operation attempts (syscall entry)
+- `fd_write` - `write()`/`pwrite64()` result and byte count (descriptor may be file, pipe, or socket)
 - `priv_setuid`, `priv_setgid`, `priv_sudo` - Privilege escalation
 
 **Security Monitoring (MITRE ATT&CK):**

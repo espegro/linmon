@@ -47,6 +47,40 @@ struct {
     __type(value, __u64);
 } telemetry_counters SEC(".maps");
 
+// Correlate syscall entry detections with syscall exit results. Keys include
+// TID (pid_tgid) so concurrent threads cannot overwrite one another.
+struct pending_security_value {
+    struct security_event event;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, struct pending_security_value);
+} pending_security SEC(".maps");
+
+struct pending_file_value {
+    struct file_event event;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, struct pending_file_value);
+} pending_file_writes SEC(".maps");
+
+struct pending_udp_recv_value {
+    __u64 sock;
+    __u64 msg;
+    __u32 uid;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, struct pending_udp_recv_value);
+} pending_udp_recv SEC(".maps");
+
 static __always_inline void count_telemetry_loss(__u32 key)
 {
     __u64 *counter = bpf_map_lookup_elem(&telemetry_counters, &key);
@@ -57,13 +91,56 @@ static __always_inline void count_telemetry_loss(__u32 key)
 static __always_inline void *reserve_event(__u64 size)
 {
     void *event = bpf_ringbuf_reserve(&events, size, 0);
-    if (!event)
+    if (!event) {
         count_telemetry_loss(TELEMETRY_RINGBUF_DROPPED);
+    }
     return event;
 }
 
 // All event reservations below use the single events ring buffer.
 #define bpf_ringbuf_reserve(map, size, flags) reserve_event(size)
+
+static __always_inline int remember_security_attempt(struct security_event *event)
+{
+    __u64 key = bpf_get_current_pid_tgid();
+    // The event is the first and only member of the map value, so the event
+    // pointer is layout-compatible with the value passed to the map helper.
+    return bpf_map_update_elem(&pending_security, &key, event, BPF_ANY);
+}
+
+static __always_inline int emit_security_result(__s64 result)
+{
+    __u64 key = bpf_get_current_pid_tgid();
+    struct pending_security_value *pending = bpf_map_lookup_elem(&pending_security, &key);
+    if (!pending)
+        return 0;
+    struct security_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
+    if (event) {
+        __builtin_memcpy(event, &pending->event, sizeof(*event));
+        event->result = result;
+        event->result_known = 1;
+        bpf_ringbuf_submit(event, 0);
+    }
+    bpf_map_delete_elem(&pending_security, &key);
+    return 0;
+}
+
+static __always_inline int emit_file_write_result(__s64 result)
+{
+    __u64 key = bpf_get_current_pid_tgid();
+    struct pending_file_value *pending = bpf_map_lookup_elem(&pending_file_writes, &key);
+    if (!pending)
+        return 0;
+    struct file_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
+    if (event) {
+        __builtin_memcpy(event, &pending->event, sizeof(*event));
+        event->result = result;
+        event->result_known = 1;
+        bpf_ringbuf_submit(event, 0);
+    }
+    bpf_map_delete_elem(&pending_file_writes, &key);
+    return 0;
+}
 
 // Rate limiting state per UID
 struct rate_limit_state {
@@ -758,6 +835,85 @@ int handle_openat2_kp(struct pt_regs *ctx)
     return handle_openat_common(filename, (int)how.flags);
 }
 
+// Legacy direct open()/creat() syscalls remain available to programs that do
+// not use the libc openat() wrapper.
+SEC("tp/syscalls/sys_enter_open")
+int handle_open_tp(struct trace_event_raw_sys_enter *ctx)
+{
+    return handle_openat_common((const char *)ctx->args[0], (int)ctx->args[1]);
+}
+SYSCALL_KPROBE(open)
+int handle_open_kp(struct pt_regs *ctx)
+{
+    return handle_openat_common((const char *)SYSCALL_ARG1(ctx), (int)SYSCALL_ARG2(ctx));
+}
+SEC("tp/syscalls/sys_enter_creat")
+int handle_creat_tp(struct trace_event_raw_sys_enter *ctx)
+{
+    return handle_openat_common((const char *)ctx->args[0], O_WRONLY | O_CREAT | O_TRUNC);
+}
+SYSCALL_KPROBE(creat)
+int handle_creat_kp(struct pt_regs *ctx)
+{
+    return handle_openat_common((const char *)SYSCALL_ARG1(ctx), O_WRONLY | O_CREAT | O_TRUNC);
+}
+
+// Log actual descriptor-write syscall results. Descriptors may refer to files,
+// pipes, or sockets; the event reports the descriptor because resolving a
+// stable path here is not reliable.
+static __always_inline int remember_file_write(__u32 fd, __u64 count)
+{
+    __u32 uid = bpf_get_current_uid_gid();
+    if (!should_monitor_uid(uid) || should_rate_limit(uid))
+        return 0;
+    struct pending_file_value pending = {};
+    struct file_event *event = &pending.event;
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    event->type = EVENT_FD_WRITE;
+    event->timestamp = bpf_ktime_get_ns();
+    event->pid = bpf_get_current_pid_tgid() >> 32;
+    event->uid = uid;
+    event->target_fd = fd;
+    event->requested_bytes = count;
+    FILL_PROCESS_CONTEXT(event, task);
+    FILL_NAMESPACE_INFO(event, task);
+    bpf_get_current_comm(&event->comm, sizeof(event->comm));
+    __u64 key = bpf_get_current_pid_tgid();
+    return bpf_map_update_elem(&pending_file_writes, &key, &pending, BPF_ANY);
+}
+
+SEC("tp/syscalls/sys_enter_write")
+int handle_write_enter_tp(struct trace_event_raw_sys_enter *ctx)
+{
+    return remember_file_write((__u32)ctx->args[0], ctx->args[2]);
+}
+SYSCALL_KPROBE(write)
+int handle_write_enter_kp(struct pt_regs *ctx)
+{
+    return remember_file_write((__u32)SYSCALL_ARG1(ctx), (__u64)SYSCALL_ARG3(ctx));
+}
+SEC("tp/syscalls/sys_exit_write")
+int handle_write_exit_tp(struct trace_event_raw_sys_exit *ctx)
+{
+    return emit_file_write_result(ctx->ret);
+}
+
+SEC("tp/syscalls/sys_enter_pwrite64")
+int handle_pwrite64_enter_tp(struct trace_event_raw_sys_enter *ctx)
+{
+    return remember_file_write((__u32)ctx->args[0], ctx->args[2]);
+}
+SYSCALL_KPROBE(pwrite64)
+int handle_pwrite64_enter_kp(struct pt_regs *ctx)
+{
+    return remember_file_write((__u32)SYSCALL_ARG1(ctx), (__u64)SYSCALL_ARG3(ctx));
+}
+SEC("tp/syscalls/sys_exit_pwrite64")
+int handle_pwrite64_exit_tp(struct trace_event_raw_sys_exit *ctx)
+{
+    return emit_file_write_result(ctx->ret);
+}
+
 // Helper function for unlinkat monitoring (shared between tracepoint and kprobe)
 static __always_inline int handle_unlinkat_common(const char *filename)
 {
@@ -1309,6 +1465,146 @@ int BPF_KPROBE(udpv6_sendmsg_enter, struct sock *sk, struct msghdr *msg, size_t 
     return 0;
 }
 
+// Track the socket and msghdr while the UDP receive operation is in flight.
+// udp_recvmsg fills msg_name with the source endpoint before it returns, so the
+// return probe can report only successfully received datagrams and their size.
+static __always_inline int remember_udp_receive(struct sock *sk,
+                                                struct msghdr *msg)
+{
+    __u32 uid = bpf_get_current_uid_gid();
+    if (!should_monitor_uid(uid) || should_rate_limit(uid))
+        return 0;
+    __u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
+    if (family != AF_INET && family != AF_INET6)
+        return 0;
+
+    __u64 key = bpf_get_current_pid_tgid();
+    struct pending_udp_recv_value pending = {
+        .sock = (__u64)(unsigned long)sk,
+        .msg = (__u64)(unsigned long)msg,
+        .uid = uid,
+    };
+    return bpf_map_update_elem(&pending_udp_recv, &key, &pending, BPF_ANY);
+}
+
+SEC("kprobe/udp_recvmsg")
+int BPF_KPROBE(udp_recvmsg_enter, struct sock *sk, struct msghdr *msg,
+               size_t len, int flags, int *addr_len)
+{
+    (void)len;
+    (void)flags;
+    (void)addr_len;
+    return remember_udp_receive(sk, msg);
+}
+
+SEC("kprobe/udpv6_recvmsg")
+int BPF_KPROBE(udpv6_recvmsg_enter, struct sock *sk, struct msghdr *msg,
+               size_t len, int flags, int *addr_len)
+{
+    (void)len;
+    (void)flags;
+    (void)addr_len;
+    return remember_udp_receive(sk, msg);
+}
+
+static __always_inline int emit_udp_receive_result(long result)
+{
+    __u64 key = bpf_get_current_pid_tgid();
+    struct pending_udp_recv_value *stored = bpf_map_lookup_elem(&pending_udp_recv, &key);
+    if (!stored)
+        return 0;
+    struct pending_udp_recv_value pending = *stored;
+    bpf_map_delete_elem(&pending_udp_recv, &key);
+    if (result < 0)
+        return 0;
+
+    struct sock *sk = (struct sock *)(unsigned long)pending.sock;
+    struct msghdr *msg = (struct msghdr *)(unsigned long)pending.msg;
+    __u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
+    if (family != AF_INET && family != AF_INET6)
+        return 0;
+
+    struct network_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
+    if (!event)
+        return 0;
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    event->type = EVENT_NET_RECV_UDP;
+    event->timestamp = bpf_ktime_get_ns();
+    event->pid = bpf_get_current_pid_tgid() >> 32;
+    event->uid = pending.uid;
+    FILL_PROCESS_CONTEXT(event, task);
+    FILL_NAMESPACE_INFO(event, task);
+    bpf_get_current_comm(&event->comm, sizeof(event->comm));
+    event->family = family;
+    event->protocol = IPPROTO_UDP;
+    event->bytes_received = result;
+
+    void *peer_addr = BPF_CORE_READ(msg, msg_name);
+    if (family == AF_INET) {
+        __u32 local_addr = BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
+        __u16 local_port = BPF_CORE_READ(sk, __sk_common.skc_num);
+        __u32 remote_addr = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+        __u16 remote_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
+        if (peer_addr) {
+            struct sockaddr_in peer = {};
+            if (bpf_probe_read_kernel(&peer, sizeof(peer), peer_addr) == 0 &&
+                peer.sin_family == AF_INET) {
+                remote_addr = peer.sin_addr.s_addr;
+                remote_port = peer.sin_port;
+                event->peer_known = 1;
+            }
+        } else if (remote_addr != 0) {
+            event->peer_known = 1;  // Connected UDP socket
+        }
+        __builtin_memcpy(event->saddr, &remote_addr, sizeof(remote_addr));
+        __builtin_memcpy(event->daddr, &local_addr, sizeof(local_addr));
+        event->sport = __bpf_ntohs(remote_port);
+        event->dport = local_port;
+    } else {
+        __u16 local_port = BPF_CORE_READ(sk, __sk_common.skc_num);
+        __u16 remote_port_be = BPF_CORE_READ(sk, __sk_common.skc_dport);
+        BPF_CORE_READ_INTO(&event->daddr, sk,
+                           __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
+        BPF_CORE_READ_INTO(&event->saddr, sk,
+                           __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+        if (peer_addr) {
+            struct sockaddr_in6 peer6 = {};
+            if (bpf_probe_read_kernel(&peer6, sizeof(peer6), peer_addr) == 0 &&
+                peer6.sin6_family == AF_INET6) {
+                __builtin_memcpy(event->saddr, &peer6.sin6_addr, 16);
+                remote_port_be = peer6.sin6_port;
+                event->peer_known = 1;
+            }
+        } else {
+            bool remote_set = false;
+            for (int i = 0; i < 16; i++) {
+                if (event->saddr[i] != 0) {
+                    remote_set = true;
+                    break;
+                }
+            }
+            event->peer_known = remote_set;
+        }
+        event->sport = __bpf_ntohs(remote_port_be);
+        event->dport = local_port;
+    }
+
+    bpf_ringbuf_submit(event, 0);
+    return 0;
+}
+
+SEC("kretprobe/udp_recvmsg")
+int BPF_KRETPROBE(udp_recvmsg_exit, long result)
+{
+    return emit_udp_receive_result(result);
+}
+
+SEC("kretprobe/udpv6_recvmsg")
+int BPF_KRETPROBE(udpv6_recvmsg_exit, long result)
+{
+    return emit_udp_receive_result(result);
+}
+
 // ============================================================================
 // VSOCK MONITORING (VM/Container Communication)
 // ============================================================================
@@ -1590,9 +1886,8 @@ static __always_inline int handle_ptrace_common(long request, __u32 target_pid)
     if (should_rate_limit_security(uid))
         return 0;
 
-    struct security_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (!event)
-        return 0;
+    struct security_event event_data = {};
+    struct security_event *event = &event_data;
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
     event->type = EVENT_SECURITY_PTRACE;
@@ -1611,8 +1906,7 @@ static __always_inline int handle_ptrace_common(long request, __u32 target_pid)
     bpf_get_current_comm(&event->comm, sizeof(event->comm));
     event->filename[0] = '\0';
 
-    bpf_ringbuf_submit(event, 0);
-    return 0;
+    return remember_security_attempt(event);
 }
 
 SEC("tp/syscalls/sys_enter_ptrace")
@@ -1631,6 +1925,12 @@ int handle_ptrace_kp(struct pt_regs *ctx)
     return handle_ptrace_common(request, target_pid);
 }
 
+SEC("tp/syscalls/sys_exit_ptrace")
+int handle_ptrace_exit_tp(struct trace_event_raw_sys_exit *ctx)
+{
+    return emit_security_result(ctx->ret);
+}
+
 // ============================================================================
 // SECURITY MONITORING - Kernel Module Loading (MITRE ATT&CK T1547.006)
 // ============================================================================
@@ -1644,9 +1944,8 @@ int handle_finit_module_tp(struct trace_event_raw_sys_enter *ctx)
     // Module loading is always security-relevant (only root can do it anyway)
     // Don't apply UID filtering - we want to know about all module loads
 
-    struct security_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (!event)
-        return 0;
+    struct security_event event_data = {};
+    struct security_event *event = &event_data;
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
     event->type = EVENT_SECURITY_MODULE;
@@ -1665,8 +1964,7 @@ int handle_finit_module_tp(struct trace_event_raw_sys_enter *ctx)
     bpf_get_current_comm(&event->comm, sizeof(event->comm));
     event->filename[0] = '\0';  // Can't easily get module name from fd
 
-    bpf_ringbuf_submit(event, 0);
-    return 0;
+    return remember_security_attempt(event);
 }
 
 SYSCALL_KPROBE(finit_module)
@@ -1674,9 +1972,8 @@ int handle_finit_module_kp(struct pt_regs *ctx)
 {
     __u32 uid = bpf_get_current_uid_gid();
 
-    struct security_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (!event)
-        return 0;
+    struct security_event event_data = {};
+    struct security_event *event = &event_data;
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
     event->type = EVENT_SECURITY_MODULE;
@@ -1695,8 +1992,7 @@ int handle_finit_module_kp(struct pt_regs *ctx)
     bpf_get_current_comm(&event->comm, sizeof(event->comm));
     event->filename[0] = '\0';
 
-    bpf_ringbuf_submit(event, 0);
-    return 0;
+    return remember_security_attempt(event);
 }
 
 // init_module is the legacy syscall (loads module from memory buffer)
@@ -1705,9 +2001,8 @@ int handle_init_module_tp(struct trace_event_raw_sys_enter *ctx)
 {
     __u32 uid = bpf_get_current_uid_gid();
 
-    struct security_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (!event)
-        return 0;
+    struct security_event event_data = {};
+    struct security_event *event = &event_data;
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
     event->type = EVENT_SECURITY_MODULE;
@@ -1726,8 +2021,7 @@ int handle_init_module_tp(struct trace_event_raw_sys_enter *ctx)
     bpf_get_current_comm(&event->comm, sizeof(event->comm));
     event->filename[0] = '\0';
 
-    bpf_ringbuf_submit(event, 0);
-    return 0;
+    return remember_security_attempt(event);
 }
 
 SYSCALL_KPROBE(init_module)
@@ -1735,9 +2029,8 @@ int handle_init_module_kp(struct pt_regs *ctx)
 {
     __u32 uid = bpf_get_current_uid_gid();
 
-    struct security_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (!event)
-        return 0;
+    struct security_event event_data = {};
+    struct security_event *event = &event_data;
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
     event->type = EVENT_SECURITY_MODULE;
@@ -1756,8 +2049,18 @@ int handle_init_module_kp(struct pt_regs *ctx)
     bpf_get_current_comm(&event->comm, sizeof(event->comm));
     event->filename[0] = '\0';
 
-    bpf_ringbuf_submit(event, 0);
-    return 0;
+    return remember_security_attempt(event);
+}
+
+SEC("tp/syscalls/sys_exit_finit_module")
+int handle_finit_module_exit_tp(struct trace_event_raw_sys_exit *ctx)
+{
+    return emit_security_result(ctx->ret);
+}
+SEC("tp/syscalls/sys_exit_init_module")
+int handle_init_module_exit_tp(struct trace_event_raw_sys_exit *ctx)
+{
+    return emit_security_result(ctx->ret);
 }
 
 // ============================================================================
@@ -2076,9 +2379,8 @@ static __always_inline int handle_bpf_common(int cmd, unsigned int attr_size)
     if (cmd != BPF_PROG_LOAD && cmd != BPF_MAP_CREATE && cmd != BPF_BTF_LOAD)
         return 0;
 
-    struct security_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (!event)
-        return 0;
+    struct security_event event_data = {};
+    struct security_event *event = &event_data;
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
     event->type = EVENT_SECURITY_BPF;
@@ -2097,8 +2399,7 @@ static __always_inline int handle_bpf_common(int cmd, unsigned int attr_size)
     bpf_get_current_comm(&event->comm, sizeof(event->comm));
     event->filename[0] = '\0';
 
-    bpf_ringbuf_submit(event, 0);
-    return 0;
+    return remember_security_attempt(event);
 }
 
 SEC("tp/syscalls/sys_enter_bpf")
@@ -2115,6 +2416,12 @@ int handle_bpf_kp(struct pt_regs *ctx)
     int cmd = (int)SYSCALL_ARG1(ctx);
     unsigned int attr_size = (unsigned int)SYSCALL_ARG3(ctx);
     return handle_bpf_common(cmd, attr_size);
+}
+
+SEC("tp/syscalls/sys_exit_bpf")
+int handle_bpf_exit_tp(struct trace_event_raw_sys_exit *ctx)
+{
+    return emit_security_result(ctx->ret);
 }
 
 // ============================================================================

@@ -951,6 +951,9 @@ int logger_log_file_event(const struct file_event *event)
     case EVENT_FILE_MODIFY:
         event_type = "file_modify";
         break;
+    case EVENT_FD_WRITE:
+        event_type = "fd_write";
+        break;
     default:
         event_type = "file_unknown";
     }
@@ -998,20 +1001,32 @@ int logger_log_file_event(const struct file_event *event)
         fprintf(log_fp, ",\"tty\":\"\"");
     }
 
-    fprintf(log_fp, ",\"comm\":\"%s\",\"filename\":\"%s\"", comm_escaped, filename_escaped);
+    fprintf(log_fp, ",\"comm\":\"%s\"", comm_escaped);
+    if (event->type != EVENT_FD_WRITE) {
+        fprintf(log_fp, ",\"filename\":\"%s\"", filename_escaped);
 
-    // Extract process_name (basename) from filename
-    const char *process_name = strrchr(event->filename, '/');
-    if (process_name) {
-        process_name++;  // Skip the '/'
-    } else {
-        process_name = event->filename;  // No slash, use full filename
+        // Extract process_name (basename) from filename
+        const char *process_name = strrchr(event->filename, '/');
+        if (process_name)
+            process_name++;
+        else
+            process_name = event->filename;
+        char process_name_escaped[MAX_FILENAME_LEN * 6] = {0};
+        json_escape(process_name, process_name_escaped, sizeof(process_name_escaped));
+        fprintf(log_fp, ",\"process_name\":\"%s\"", process_name_escaped);
     }
-    char process_name_escaped[MAX_FILENAME_LEN * 6] = {0};
-    json_escape(process_name, process_name_escaped, sizeof(process_name_escaped));
-    fprintf(log_fp, ",\"process_name\":\"%s\"", process_name_escaped);
 
     fprintf(log_fp, ",\"flags\":%u", event->flags);
+    if (event->type == EVENT_FD_WRITE) {
+        fprintf(log_fp, ",\"fd\":%u,\"requested_bytes\":%llu,\"result\":%lld,\"bytes_written\":%llu,\"outcome\":\"%s\"",
+                event->target_fd,
+                (unsigned long long)event->requested_bytes,
+                (long long)event->result,
+                event->result > 0 ? (unsigned long long)event->result : 0ULL,
+                event->result >= 0 ? "success" : "failure");
+    } else {
+        fprintf(log_fp, ",\"operation_phase\":\"attempt\"");
+    }
 
     // Log container info (sparse - only if in container)
     log_container_info(event->pid, event->pid_ns, event->mnt_ns, event->net_ns);
@@ -1025,9 +1040,16 @@ int logger_log_file_event(const struct file_event *event)
 
     // Log to syslog if enabled
     if (enable_syslog) {
-        syslog(LOG_INFO, "%s: pid=%u uid=%u comm=%s filename=\"%s\"",
-               event_type, event->pid, event->uid, event->comm,
-               filename_escaped);
+        if (event->type == EVENT_FD_WRITE) {
+            syslog(LOG_INFO, "%s: pid=%u uid=%u comm=%s fd=%u result=%lld requested=%llu",
+                   event_type, event->pid, event->uid, event->comm,
+                   event->target_fd, (long long)event->result,
+                   (unsigned long long)event->requested_bytes);
+        } else {
+            syslog(LOG_INFO, "%s: pid=%u uid=%u comm=%s filename=\"%s\" phase=attempt",
+                   event_type, event->pid, event->uid, event->comm,
+                   filename_escaped);
+        }
     }
 
     return 0;
@@ -1059,6 +1081,9 @@ int logger_log_network_event(const struct network_event *event)
         break;
     case EVENT_NET_SEND_UDP:
         event_type = "net_send_udp";
+        break;
+    case EVENT_NET_RECV_UDP:
+        event_type = "net_recv_udp";
         break;
     case EVENT_NET_VSOCK_CONNECT:
         event_type = "net_vsock_connect";
@@ -1160,6 +1185,11 @@ int logger_log_network_event(const struct network_event *event)
             "\"daddr\":\"%s\",\"sport\":%u,\"dport\":%u",
             saddr_str, daddr_str,
             event->sport, event->dport);
+    if (event->type == EVENT_NET_RECV_UDP) {
+        fprintf(log_fp, ",\"bytes_received\":%lld,\"peer_known\":%s",
+                (long long)event->bytes_received,
+                event->peer_known ? "true" : "false");
+    }
 
     // Log container info (sparse - only if in container)
     log_container_info(event->pid, event->pid_ns, event->mnt_ns, event->net_ns);
@@ -1172,11 +1202,20 @@ int logger_log_network_event(const struct network_event *event)
 
     if (need_syslog) {
         size_t pos = 0;
-        syslog_append(syslog_buf, sizeof(syslog_buf), &pos,
-                     "%s: seq=%lu host=%s user=%s(%u) pid=%u comm=%s %s:%u->%s:%u",
-                     event_type, seq, hostname, username, event->uid,
-                     event->pid, event->comm,
-                     saddr_str, event->sport, daddr_str, event->dport);
+        if (event->type == EVENT_NET_RECV_UDP) {
+            syslog_append(syslog_buf, sizeof(syslog_buf), &pos,
+                         "%s: seq=%lu host=%s user=%s(%u) pid=%u comm=%s %s:%u<-%s:%u bytes=%lld peer_known=%u",
+                         event_type, seq, hostname, username, event->uid,
+                         event->pid, event->comm,
+                         daddr_str, event->dport, saddr_str, event->sport,
+                         (long long)event->bytes_received, event->peer_known);
+        } else {
+            syslog_append(syslog_buf, sizeof(syslog_buf), &pos,
+                         "%s: seq=%lu host=%s user=%s(%u) pid=%u comm=%s %s:%u->%s:%u",
+                         event_type, seq, hostname, username, event->uid,
+                         event->pid, event->comm,
+                         saddr_str, event->sport, daddr_str, event->dport);
+        }
     }
 
     pthread_mutex_unlock(&log_mutex);
@@ -1306,6 +1345,8 @@ int logger_log_privilege_event(const struct privilege_event *event)
         json_escape(event->target_comm, target_escaped, sizeof(target_escaped));
         fprintf(log_fp, ",\"target\":\"%s\"", target_escaped);
     }
+    if (event->type == EVENT_PRIV_SETUID || event->type == EVENT_PRIV_SETGID)
+        fprintf(log_fp, ",\"operation_phase\":\"attempt\"");
 
     // Log container info (sparse - only if in container)
     log_container_info(event->pid, event->pid_ns, event->mnt_ns, event->net_ns);
@@ -1328,6 +1369,8 @@ int logger_log_privilege_event(const struct privilege_event *event)
             syslog_append(syslog_buf, sizeof(syslog_buf), &pos,
                          " target=%s", event->target_comm);
         }
+        if (event->type == EVENT_PRIV_SETUID || event->type == EVENT_PRIV_SETGID)
+            syslog_append(syslog_buf, sizeof(syslog_buf), &pos, " phase=attempt");
     }
 
     pthread_mutex_unlock(&log_mutex);
@@ -1582,6 +1625,28 @@ int logger_log_security_event(const struct security_event *event)
         fprintf(log_fp, ",\"write_access\":%s", (wronly || rdwr) ? "true" : "false");
     }
 
+    if ((event->type == EVENT_SECURITY_PTRACE ||
+         event->type == EVENT_SECURITY_MODULE ||
+         event->type == EVENT_SECURITY_BPF) && event->result_known) {
+        fprintf(log_fp, ",\"result\":%lld,\"outcome\":\"%s\"",
+                (long long)event->result,
+                event->result >= 0 ? "success" : "failure");
+    } else if (event->type == EVENT_SECURITY_PTRACE ||
+               event->type == EVENT_SECURITY_MODULE ||
+               event->type == EVENT_SECURITY_BPF ||
+               event->type == EVENT_SECURITY_MEMFD ||
+               event->type == EVENT_SECURITY_BIND ||
+               event->type == EVENT_SECURITY_UNSHARE ||
+               event->type == EVENT_SECURITY_EXECVEAT ||
+               event->type == EVENT_SECURITY_CRED_READ ||
+               event->type == EVENT_SECURITY_LDPRELOAD ||
+               event->type == EVENT_SECURITY_SUID ||
+               event->type == EVENT_SECURITY_CRED_WRITE ||
+               event->type == EVENT_SECURITY_LOG_TAMPER ||
+               event->type == EVENT_RAW_DISK_ACCESS) {
+        fprintf(log_fp, ",\"operation_phase\":\"attempt\"");
+    }
+
     // Log container info (sparse - only if in container)
     log_container_info(event->pid, event->pid_ns, event->mnt_ns, event->net_ns);
 
@@ -1612,6 +1677,20 @@ int logger_log_security_event(const struct security_event *event)
                           seq, event_type, hostname, username, event->uid,
                           event->pid, event->comm))
             truncated = true;
+        if (event->result_known &&
+            (event->type == EVENT_SECURITY_PTRACE ||
+             event->type == EVENT_SECURITY_MODULE ||
+             event->type == EVENT_SECURITY_BPF)) {
+            if (!syslog_append(syslog_buf, sizeof(syslog_buf), &pos,
+                               " result=%lld outcome=%s", (long long)event->result,
+                               event->result >= 0 ? "success" : "failure"))
+                truncated = true;
+        } else if (event->type == EVENT_SECURITY_PTRACE ||
+                   event->type == EVENT_SECURITY_MODULE ||
+                   event->type == EVENT_SECURITY_BPF) {
+            if (!syslog_append(syslog_buf, sizeof(syslog_buf), &pos, " phase=attempt"))
+                truncated = true;
+        }
 
         // Add event-specific critical fields (sparse - only relevant fields per type)
         switch (event->type) {

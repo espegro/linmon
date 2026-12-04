@@ -100,6 +100,7 @@ enum event_type {
     EVENT_SECURITY_CRED_WRITE = 26,  // T1098.001 - Account manipulation (/etc/passwd, shadow, sudoers writes)
     EVENT_SECURITY_LOG_TAMPER = 27,  // T1070.001 - Log file tampering (/var/log/* deletion/truncate)
     EVENT_RAW_DISK_ACCESS = 28,      // T1561.001/002 - Disk Wipe (raw block device write access)
+    EVENT_FD_WRITE = 29,             // Successful/failed descriptor write with byte counts
 };
 
 // Process information stored in map
@@ -151,6 +152,10 @@ struct file_event {
     __u32 pid_ns;
     __u32 mnt_ns;
     __u32 net_ns;
+    __s64 result;                    // Syscall return value; negative values are -errno
+    __u32 target_fd;                  // For EVENT_FD_WRITE
+    __u64 requested_bytes;            // For EVENT_FD_WRITE
+    __u8 result_known;                // false means syscall-entry attempt only
 };
 
 struct network_event {
@@ -173,6 +178,8 @@ struct network_event {
     __u32 pid_ns;
     __u32 mnt_ns;
     __u32 net_ns;
+    __s64 bytes_received;           // For EVENT_NET_RECV_UDP; syscall return value
+    __u8 peer_known;                // Source endpoint was available at receive return
 };
 
 struct privilege_event {
@@ -216,6 +223,8 @@ struct security_event {
     __u32 pid_ns;
     __u32 mnt_ns;
     __u32 net_ns;
+    __s64 result;                    // Syscall return value; negative values are -errno
+    __u8 result_known;                // false means syscall-entry attempt only
 };
 
 // Persistence mechanism detection event (T1053, T1547)

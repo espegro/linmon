@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-04
+
+### Added
+
+- Log optional UDP receive metadata, peer information when available, and the
+  number of bytes returned by receive calls. Packet payloads are not logged.
+- Mark syscall-entry file and security events as attempts; report syscall return
+  values for ptrace, module loading, BPF operations, write, and pwrite64.
+- Monitor direct `open()` and `creat()` calls and log descriptor write byte counts.
+
 ## [1.10.1] - 2026-09-06
 
 ### Fixed
