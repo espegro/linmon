@@ -597,8 +597,22 @@ static void test_config_symlink_rejected(void)
     free_config(&config);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1) {
+        for (int i = 1; i < argc; i++) {
+            struct linmon_config config = {0};
+            int err = load_config(&config, argv[i]);
+            free_config(&config);
+            if (err) {
+                fprintf(stderr, "Invalid example %s: %s\n", argv[i], strerror(-err));
+                return 1;
+            }
+            printf("Validated %s\n", argv[i]);
+        }
+        return 0;
+    }
+
     TEST_SUITE("LinMon Config Tests - Parsing and Validation");
 
     test_config_defaults();

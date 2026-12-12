@@ -10,6 +10,10 @@ Comprehensive unit test suite for LinMon's critical components, covering securit
 make test
 ```
 
+The C suites use the libraries listed in the [build guide](../INSTALL.md#dependencies).
+Unit tests run without sudo, a running daemon or bpftool. The runner also
+checks installation of rotation rules using temporary files.
+
 This will:
 1. Compile all test binaries
 2. Run each test suite in sequence
@@ -26,7 +30,7 @@ This will:
 ./build/tests/test_logger
 
 # Config tests (parsing, validation, security checks)
-./build/tests/test_config
+LINMON_TEST_MODE=1 ./build/tests/test_config
 
 # Procfs tests (buffer handling, edge cases)
 ./build/tests/test_procfs
@@ -34,7 +38,7 @@ This will:
 
 ## Test Coverage
 
-### test_filter.c (71 tests)
+### test_filter.c
 Tests the event filtering and sensitive data redaction system.
 
 **Redaction Tests:**
@@ -57,7 +61,7 @@ Tests the event filtering and sensitive data redaction system.
 - Partial prefix edge cases
 - NULL and empty string handling
 
-### test_logger.c (47 tests)
+### test_logger.c
 Tests JSON escaping for safe event logging.
 
 **Escape Tests:**
@@ -77,9 +81,9 @@ Tests JSON escaping for safe event logging.
 - Empty strings
 - Only special characters
 - Double escaping
-- High-bit characters (UTF-8 pass-through)
+- Valid UTF-8 and replacement of malformed bytes
 
-### test_config.c (89 tests)
+### test_config.c
 Tests configuration file parsing and validation.
 
 **Parsing Tests:**
@@ -88,7 +92,7 @@ Tests configuration file parsing and validation.
 - Size parsing with K/M/G suffixes
 - String lists (comma-separated)
 - Comments and empty lines
-- Malformed lines (skipped gracefully)
+- Rejected malformed lines, invalid CIDRs and overflowing sizes
 
 **Validation Tests:**
 - Path security: Must be absolute, no `..`
@@ -99,15 +103,14 @@ Tests configuration file parsing and validation.
 
 **Security Tests:**
 - World-writable config file rejected (-EPERM)
-- Non-root ownership warnings
-- Group-writable warnings
+- Test builds can skip root ownership and group-write checks on fixtures via `LINMON_TEST_MODE=1`. Production rejects both conditions.
 
 **Feature Coverage:**
 - All monitoring options (processes, network, security)
 - Cache configuration
 - Security monitoring flags (14 MITRE ATT&CK techniques)
 
-### test_procfs.c (54 tests)
+### test_procfs.c
 Tests /proc filesystem reading with focus on buffer safety.
 
 **cmdline Tests:**
@@ -158,17 +161,26 @@ print_test_summary();  // At end of main()
 - No external dependencies
 - Exit code 0 (pass) or 1 (fail)
 
-## Test Statistics
+## Coverage and counts
 
-**Total**: 283 tests across 5 test suites
-- test_filter: 71 tests
-- test_logger: 47 tests
-- test_config: 89 tests
-- test_procfs: 54 tests
-- test_utils: 22 tests
+The v1.11.1 reference run recorded 593 assertions across nine C suites.
+Counts can vary with the environment, especially for procfs. In addition
+to the suites above, `test_utils`, `test_filehash`, `test_pkgcache`,
+`test_monitor_config` and `test_rotation` cover file operations, caches,
+the kernel configuration map, JSON exit status and log rotation.
 
-**Completion Status**: ✅ All tests passing
+## Documentation checks
+
+Run `make test-docs` with Python 3.11 or newer after installing the build
+dependencies. This checks the shipped configurations and JSON examples,
+integration field mappings and the layout of a temporary release archive.
+
+For the optional integration check, put `vector` and `clickhouse` on PATH and
+run `python3 -B tests/check_pipeline.py`. It tests the example transforms,
+ClickHouse Local ingestion, and applying the migration twice to a table
+with an existing record. It does not connect to a production database.
 
 ## Adding New Tests
 
-See the full README for detailed instructions on adding new tests, test guidelines, CI/CD integration, and debugging tips.
+Add a `tests/test_NAME.c` file and a corresponding compile rule in
+`Makefile`. Run `make test` and check the summary for the new suite.

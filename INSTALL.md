@@ -30,13 +30,11 @@ ls -l /sys/kernel/btf/vmlinux
 ```
 
 ### Supported Distributions
-| Distribution | Kernel | Status | Notes |
-|--------------|--------|--------|-------|
-| Ubuntu 24.04 | 6.8+ | ✅ Fully supported | All features work |
-| Ubuntu 22.04 | 5.15+ | ✅ Fully supported | All features work |
-| RHEL 9 / Rocky 9 / AlmaLinux 9 | 5.14+ | ✅ Fully supported | Some syscall tracepoints may fall back to kprobes |
-| RHEL 10 / Rocky 10 | 6.x+ | ✅ Release build available | Newer kernel, full support expected |
-| Debian 12+ | 6.1+ | ✅ Should work | Similar to Ubuntu |
+
+Binary archives target Ubuntu 24.04 and 26.04 on amd64 and RHEL-compatible
+9 and 10 on x86-64. For other hosts build from source and check kernel support.
+See [runtime libraries and package names](README.md#runtime-requirements-deployed-binary)
+before installing a binary archive. Source builds also need the tools below.
 
 ## Dependencies
 
@@ -127,8 +125,8 @@ cd linmon
 
 **Option 2: Release tarball**:
 ```bash
-# Download latest release (replace VERSION with actual version, e.g., v1.4.2)
-VERSION=v1.4.2
+# Pin a source release, for example v1.11.1
+VERSION=v1.11.1
 curl -L -O https://github.com/espegro/linmon/archive/refs/tags/${VERSION}.tar.gz
 tar xzf ${VERSION}.tar.gz
 cd linmon-${VERSION#v}
@@ -183,7 +181,8 @@ ls /sys/kernel/btf/vmlinux
 
 ### Method 1: Automated Installation (Recommended)
 
-Use the provided installation script with security checks:
+Run this from the source tree after `make` or from a binary archive containing
+the installer. The v1.11.1 binary archives require [manual installation](#method-3-manual-installation).
 
 ```bash
 sudo ./install.sh
@@ -191,7 +190,7 @@ sudo ./install.sh
 
 **What `install.sh` does**:
 
-1. **Detects distribution**:
+1. **Service account**:
    - Creates/uses the dedicated `linmon` system user and group
 
 2. **Creates directories**:
@@ -212,8 +211,7 @@ sudo ./install.sh
    - Validates the complete configuration before stopping an active daemon
 
 5. **Optional post-install**:
-   - Prompts to enable systemd service
-   - Prompts to start service
+   - Restarts a previously active service or prompts to enable and start a new one
 
 ### Method 2: Makefile Installation
 
@@ -222,54 +220,64 @@ sudo make install
 ```
 
 **What `make install` does**:
-- Same as `install.sh` but without interactive prompts
+- Runs `install.sh` with the same service startup prompt
 - Creates all directories with proper permissions
 - Installs binary, config, and systemd service; built-in rotation is enabled by default
 - Uses the dedicated `linmon` system user and group
 - Runs `systemctl daemon-reload`
 
-**Note**: Does NOT start or enable the service automatically.
+An active service is restarted. On a new host you can decline the startup prompt.
 
 ### Method 3: Manual Installation
 
-For advanced users who want full control:
+Use these steps for a **new installation**. For upgrades, use the installer
+from a current source checkout. It checks the old configuration before stopping
+the service and handles immutable files. Run the following blocks in one shell.
 
-#### 1. Install Binary
+#### 1. Select the binary and configuration
+
 ```bash
-sudo install -D -m 755 build/linmond /usr/local/sbin/linmond
+binary=./linmond
+if [ -f Makefile ]; then binary=./build/linmond; fi
+profile=linmon.conf
+if [ ! -f "$profile" ]; then profile=linmon.conf.example; fi
+"$binary" --version
 ```
 
-#### 2. Create Directories
+The v1.11.1 archives contain `linmon.conf.example` only. Review its defaults
+before proceeding. Newer packages with the installer also include `linmon.conf`.
+
+#### 2. Create the service account and directories
+
 ```bash
-sudo mkdir -p /var/log/linmon
-sudo mkdir -p /var/cache/linmon
-sudo mkdir -p /etc/linmon
-
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin linmon 2>/dev/null || true
-sudo chown linmon:linmon /var/log/linmon /var/cache/linmon
-
-# Set permissions
-sudo chmod 0750 /var/log/linmon /var/cache/linmon
+getent group linmon >/dev/null || sudo groupadd --system linmon
+id -u linmon >/dev/null 2>&1 || sudo useradd --system -g linmon --no-create-home --shell /usr/sbin/nologin linmon
+sudo install -d -o root -g root -m 0755 /etc/linmon
+sudo install -d -o linmon -g linmon -m 0750 /var/log/linmon /var/cache/linmon
 ```
 
-#### 3. Install Configuration
+#### 3. Install the binary and validate the configuration
+
 ```bash
-# Copy example config (only if doesn't exist)
-if [ ! -f /etc/linmon/linmon.conf ]; then
-    sudo cp linmon.conf.example /etc/linmon/linmon.conf
+sudo install -D -o root -g root -m 0755 "$binary" /usr/local/sbin/linmond
+if ! sudo test -e /etc/linmon/linmon.conf; then
+    sudo install -o root -g linmon -m 0640 "$profile" /etc/linmon/linmon.conf
 fi
-
-# Secure config file
-sudo chown root:linmon /etc/linmon/linmon.conf
-sudo chmod 0640 /etc/linmon/linmon.conf
+sudo /usr/local/sbin/linmond --check-config -c /etc/linmon/linmon.conf
 ```
 
-**Security Note**: Config file MUST be owned by `root`, must not be group- or world-writable, and should be installed as `root:linmon 0640` so the running daemon can reload it after dropping privileges.
+Stop if validation fails. The service needs group read access for reloads.
 
-#### 4. Install Systemd Service
+#### 4. Install and start the service
+
 ```bash
-sudo cp linmond.service /etc/systemd/system/
+sudo install -m 0644 linmond.service /etc/systemd/system/linmond.service
+if command -v restorecon >/dev/null; then
+    sudo restorecon -Rv /usr/local/sbin/linmond /etc/linmon /var/log/linmon /var/cache/linmon
+fi
 sudo systemctl daemon-reload
+sudo systemctl enable --now linmond
+sudo systemctl status linmond --no-pager
 ```
 
 #### 5. Log Rotation
@@ -332,15 +340,44 @@ ls -Z /usr/local/sbin/linmond
 
 ### 1. Configure LinMon
 
-Edit `/etc/linmon/linmon.conf`:
+The installer attempts to set the immutable flag on the live configuration.
+Stage a separate, root-owned candidate first. Run the blocks in the same shell.
+For a profile change set `source_file=examples/configs/server.conf` instead.
+
 ```bash
-sudo vi /etc/linmon/linmon.conf
+config=/etc/linmon/linmon.conf
+source_file=$config
+sudo install -o root -g linmon -m 0640 "$source_file" "$config.new"
+sudoedit "$config.new"
+sudo /usr/local/sbin/linmond --check-config -c "$config.new"
 ```
+
+Only proceed if validation succeeds. The following block checks the candidate
+again, keeps a backup and restores the original immutable setting. If
+`lsattr` is unsupported, check the filesystem's protection mechanism first.
+
+```bash
+(
+    set -e
+    sudo /usr/local/sbin/linmond --check-config -c "$config.new"
+    sudo cp -p "$config" "$config.bak"
+    attrs=$(sudo lsattr -d "$config")
+    if [[ ${attrs%% *} == *i* ]]; then
+        sudo chattr -i "$config"
+        trap 'sudo chattr +i "$config"' EXIT
+    fi
+    sudo mv -f "$config.new" "$config"
+)
+```
+
+After a successful replacement, [reload and verify](#5-reload-configuration).
+Changing the rotation mechanism also requires updating the external rule.
+Restart the daemon for startup-only settings such as `retain_sys_ptrace`.
 
 **Key settings to review**:
 ```ini
-# Monitor all users or only interactive users?
-min_uid = 0          # 0 = all users, 1000 = only human users
+# Choose the minimum UID independently of the TTY filter.
+min_uid = 0          # 0 = all users, 1000 = include UIDs 1000 and above
 
 # Capture command-line arguments?
 capture_cmdline = true
@@ -357,7 +394,7 @@ log_rotate_size = 100M
 log_rotate_count = 10
 ```
 
-See `linmon.conf.example` for all options with detailed explanations.
+See `linmon.conf.example` for detailed option descriptions.
 
 ### 2. Enable and Start Service
 
@@ -382,8 +419,7 @@ sudo systemctl status linmond
 
 **Check BPF programs are loaded**:
 ```bash
-sudo bpftool prog list | grep linmon
-# Should show multiple BPF programs
+sudo journalctl -b -u linmond --no-pager | grep -E "bpf_attach|monitoring started"
 ```
 
 **Generate test activity and check logs**:
@@ -396,7 +432,7 @@ ps aux | head
 sudo tail -10 /var/log/linmon/events.json
 
 # Or follow in real-time with jq
-sudo tail -f /var/log/linmon/events.json | jq
+sudo tail -F /var/log/linmon/events.json | jq
 ```
 
 **Check systemd logs for errors**:
@@ -417,11 +453,9 @@ rotation so the same files are not rotated twice.
 
 ### 5. Reload Configuration
 
-To reload config without restarting:
-```bash
-# Edit config
-sudo vi /etc/linmon/linmon.conf
+After [validating and installing the candidate](#1-configure-linmon), reload the running service.
 
+```bash
 # Reload (sends SIGHUP to daemon)
 sudo systemctl reload linmond
 
@@ -458,10 +492,12 @@ sudo rm -rf /etc/linmon
 sudo systemctl stop linmond
 sudo systemctl disable linmond
 
-# Remove files
+# Clear installer protection where applicable
+sudo chattr -i /usr/local/sbin/linmond /etc/linmon/linmon.conf
 sudo rm /usr/local/sbin/linmond
 sudo rm /etc/systemd/system/linmond.service
-sudo rm /etc/logrotate.d/linmond
+# Only remove the rule if managed by LinMon
+sudo rm -f /etc/logrotate.d/linmond
 
 # Reload systemd
 sudo systemctl daemon-reload
@@ -577,7 +613,7 @@ sudo semodule -i linmond_extra.pp
 
 2. Reduce noise with filters:
    ```bash
-   sudo vi /etc/linmon/linmon.conf
+   # Follow the candidate validation procedure in section 1 before reloading.
    # Add: ignore_processes = chrome,firefox,systemd
    # Or: min_uid = 1000  # Ignore system users
    sudo systemctl reload linmond

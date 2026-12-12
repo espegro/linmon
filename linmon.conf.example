@@ -1,7 +1,8 @@
 # ============================================================================
 # LinMon Configuration File
 # ============================================================================
-# Copy to /etc/linmon/linmon.conf and customize for your environment
+# Reference settings differ from the production defaults in linmon.conf.
+# Validate a candidate before replacing the active file. See INSTALL.md.
 #
 # LinMon is an eBPF-based system monitoring tool for Linux, similar to
 # Sysmon for Windows. It logs process execution, file operations, network
@@ -70,12 +71,12 @@ monitor_processes = true
 # Monitor process exit events
 # true  = Log both exec and exit events
 # false = Only log exec events (reduces noise from thread cleanup)
-# Note: Requires monitor_processes = true
+# Note: Requires monitor_processes = true. Exits report exit_code or signal.
 monitor_process_exit = true
 
 # Monitor file operations (create, modify, delete)
 # Warning: Can generate significant event volume
-# Logs: file_create, file_modify, file_delete events
+# Logs: file_create, file_modify and file_delete attempts, plus fd_write results
 monitor_files = false
 
 # Monitor TCP connections (connect/accept)
@@ -83,10 +84,10 @@ monitor_files = false
 # Supports both IPv4 and IPv6
 monitor_tcp = true
 
-# Monitor UDP traffic (sendmsg)
+# Monitor UDP traffic (send and receive)
 # Warning: UDP can be VERY noisy (DNS, NTP, DHCP, mDNS, etc.)
 # Only enable if you need comprehensive network monitoring
-# Logs: net_send_udp events
+# Logs: net_send_udp and net_recv_udp metadata without payloads
 # Supports both IPv4 and IPv6
 monitor_udp = false
 
@@ -127,7 +128,7 @@ require_tty = false
 # true  = Only log main processes (pid == tgid), filter out threads
 #         Good for: Reducing noise from Firefox/Chrome thread pools
 # false = Log both main processes and threads
-# Default: false (log everything for complete visibility)
+# Default: false (include non-interactive sessions)
 # Note: Set to true on desktop systems to reduce browser thread noise
 ignore_threads = false
 
@@ -152,9 +153,9 @@ only_processes =
 # NETWORK & FILE PATH FILTERING
 # ============================================================================
 
-# Network CIDR filtering (comma-separated IPv4 CIDR blocks to ignore)
-# Events TO these destination networks will be dropped in kernel before userspace
-# Note: Only filters on destination address, not source
+# Network CIDR filtering (up to 16 comma-separated IPv4 blocks)
+# Applies to TCP peers and outgoing UDP destinations.
+# Note: UDP receive and vsock events are unaffected.
 # Note: IPv4 only - IPv6 CIDR filtering not yet implemented
 # Common examples:
 #   10.0.0.0/8        - Private class A
@@ -162,7 +163,7 @@ only_processes =
 #   192.168.0.0/16    - Private class C
 #   127.0.0.0/8       - Loopback
 #   169.254.0.0/16    - Link-local
-# Leave empty to log all network traffic
+# Leave empty to disable IPv4 CIDR exclusion
 # Example for common private networks:
 #   ignore_networks = 127.0.0.0/8,192.168.0.0/16,10.0.0.0/8
 ignore_networks =

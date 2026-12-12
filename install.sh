@@ -9,7 +9,14 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
+cd -- "$(dirname -- "$0")"
 source ./log-rotation-install.sh
+
+# Source builds and flat binary archives share the same installation path.
+binary=./build/linmond
+if [ ! -f Makefile ]; then
+    binary=./linmond
+fi
 
 # Check if running as root
 if [ "$EUID" -ne 0 ]; then
@@ -19,29 +26,28 @@ fi
 
 # Upgrade preflight must run before stopping an active daemon or changing
 # immutable flags. A stale configuration therefore cannot cause downtime.
-if [ -f /etc/linmon/linmon.conf ] && [ -f build/linmond ]; then
-    if ! build/linmond --check-config -c /etc/linmon/linmon.conf; then
+if [ ! -x "$binary" ] || [ ! -f linmon.conf ] || [ ! -f linmond.service ] || [ ! -f linmond.logrotate ]; then
+    echo "Incomplete installation files. Build from source or extract the entire archive." >&2
+    exit 1
+fi
+"$binary" --version
+if [ -f /etc/linmon/linmon.conf ]; then
+    if ! "$binary" --check-config -c /etc/linmon/linmon.conf; then
         echo -e "${RED}Error: Existing configuration is not valid for this version.${NC}"
         echo -e "The running installation was left untouched."
         exit 1
     fi
 fi
 
-# Detect nobody group (Debian/Ubuntu use 'nogroup', RHEL/Rocky use 'nobody')
-if getent group nogroup >/dev/null 2>&1; then
-    NOBODY_GROUP="nogroup"
-else
-    NOBODY_GROUP="nobody"
-fi
-
 echo -e "${GREEN}=== LinMon Installation ===${NC}"
 
 # 1. Create dedicated system user
 echo -e "${YELLOW}[1/8]${NC} Creating linmon system user..."
+getent group linmon >/dev/null || groupadd --system linmon
 if id -u linmon >/dev/null 2>&1; then
     echo -e "${GREEN}✓${NC} User 'linmon' already exists"
 else
-    useradd --system --no-create-home --shell /usr/sbin/nologin linmon
+    useradd --system -g linmon --no-create-home --shell /usr/sbin/nologin linmon
     echo -e "${GREEN}✓${NC} Created system user 'linmon'"
 fi
 
@@ -123,16 +129,11 @@ fi
 chown root:linmon /etc/linmon/linmon.conf
 chmod 0640 /etc/linmon/linmon.conf
 
-if [ ! -f build/linmond ]; then
-    echo -e "${RED}Error: build/linmond not found. Run 'make' first.${NC}"
-    exit 1
-fi
-
 # Validate before restoring the immutable flag, so an invalid preserved config
 # remains straightforward to fix after the installer exits.
-if ! build/linmond --check-config -c /etc/linmon/linmon.conf; then
+if ! "$binary" --check-config -c /etc/linmon/linmon.conf; then
     echo -e "${RED}Error: Existing configuration is not valid for this version.${NC}"
-    echo -e "Fix the reported issue, then run 'make install' again."
+    echo -e "Fix the reported issue, then run 'sudo ./install.sh' again."
     exit 1
 fi
 
@@ -143,7 +144,7 @@ echo -e "${GREEN}✓${NC} Config permissions: root:linmon, mode: 0640"
 
 # 5. Install binary
 echo -e "${YELLOW}[5/8]${NC} Installing binary..."
-cp build/linmond /usr/local/sbin/
+install -D -m 0755 "$binary" /usr/local/sbin/linmond
 chown root:root /usr/local/sbin/linmond
 chmod 0755 /usr/local/sbin/linmond
 
@@ -174,7 +175,7 @@ fi
 # 7. Respect the configured rotation mode. The CLI reads the validated
 # configuration and prints exactly "internal" or "external".
 echo -e "${YELLOW}[7/8]${NC} Configuring log rotation..."
-rotation_mode=$(build/linmond --print-log-rotation -c /etc/linmon/linmon.conf)
+rotation_mode=$("$binary" --print-log-rotation -c /etc/linmon/linmon.conf)
 linmon_configure_log_rotation "$rotation_mode" /etc/logrotate.d/linmond linmond.logrotate
 
 # 8. Verify security

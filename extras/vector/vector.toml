@@ -39,7 +39,8 @@ type = "remap"
 inputs = ["linmon_logs"]
 source = '''
 # Parse JSON event
-. = parse_json!(.message)
+. = object!(parse_json!(.message))
+.type = string!(.type)
 
 # Add ingestion timestamp
 .ingest_timestamp = now()
@@ -55,13 +56,13 @@ if !exists(.hostname) {
 # Add event classification
 .event_category = if starts_with(.type, "process_") {
   "process"
-} else if starts_with(.type, "file_") {
+} else if .type == "fd_write" || starts_with(.type, "file_") {
   "file"
 } else if starts_with(.type, "net_") {
   "network"
 } else if starts_with(.type, "priv_") {
   "privilege"
-} else if starts_with(.type, "security_") {
+} else if starts_with(.type, "security_") || .type == "raw_disk_access" || .type == "auth_integrity_violation" {
   "security"
 } else {
   "other"
@@ -105,24 +106,55 @@ if !exists(.hostname) {
 # ClickHouse is ideal for analytics on large volumes of security events.
 # See extras/clickhouse/schema.sql for table schema.
 
+# Keep the original JSON field names for the other example sinks.
+[transforms.clickhouse_fields]
+type = "remap"
+inputs = ["parse_json"]
+source = '''
+if exists(.target) {
+  .target_comm = del(.target)
+}
+if is_string(.signal) {
+  .signal_name = del(.signal)
+}
+if .type == "auth_integrity_violation" {
+  .auth_file_path = del(.file_path)
+  .auth_verdict = del(.verdict)
+  .auth_modified = del(.modified)
+}
+if .type == "net_vsock_connect" {
+  .vsock_scid = to_int!(del(.saddr))
+  .vsock_dcid = to_int!(del(.daddr))
+}
+if exists(.container) {
+  .container_runtime = .container.runtime
+  .container_id = .container.id
+  .container_pod_id = .container.pod_id
+  .container_ns_pid = .container.ns_pid
+  .container_ns_mnt = .container.ns_mnt
+  .container_ns_net = .container.ns_net
+  del(.container)
+}
+'''
+
 [sinks.clickhouse]
 type = "clickhouse"
-inputs = ["parse_json"]
+inputs = ["clickhouse_fields"]
 endpoint = "http://localhost:8123"
 database = "linmon"
 table = "events"
 compression = "gzip"
-skip_unknown_fields = true
+skip_unknown_fields = false
+date_time_best_effort = true
 
 # Authentication (uncomment if needed)
 # auth.strategy = "basic"
 # auth.user = "default"
-# auth.password = "${CLICKHOUSE_PASSWORD}"
+# auth.password = "<CLICKHOUSE_PASSWORD>"
 
 # Buffer settings (tune based on event volume)
 buffer.type = "memory"
 buffer.max_events = 10000
-buffer.timeout_secs = 1
 
 # Batch settings (optimize for ClickHouse inserts)
 batch.max_bytes = 10485760  # 10MB
@@ -146,7 +178,7 @@ batch.timeout_secs = 5
 # # Authentication
 # auth.strategy = "basic"
 # auth.user = "elastic"
-# auth.password = "${ELASTICSEARCH_PASSWORD}"
+# auth.password = "<ELASTICSEARCH_PASSWORD>"
 #
 # # Buffer and batch settings
 # buffer.max_events = 1000
@@ -162,7 +194,7 @@ batch.timeout_secs = 5
 # type = "splunk_hec_logs"
 # inputs = ["parse_json"]
 # endpoint = "https://splunk.example.com:8088"
-# default_token = "${SPLUNK_HEC_TOKEN}"
+# default_token = "<SPLUNK_HEC_TOKEN>"
 # compression = "gzip"
 #
 # # Splunk metadata
@@ -193,8 +225,8 @@ batch.timeout_secs = 5
 # filename_time_format = "%Y%m%d_%H%M%S"
 #
 # # Authentication (use IAM role or credentials)
-# # auth.access_key_id = "${AWS_ACCESS_KEY_ID}"
-# # auth.secret_access_key = "${AWS_SECRET_ACCESS_KEY}"
+# # auth.access_key_id = "<AWS_ACCESS_KEY_ID>"
+# # auth.secret_access_key = "<AWS_SECRET_ACCESS_KEY>"
 #
 # # Buffer and batch settings
 # batch.max_bytes = 10485760

@@ -43,15 +43,7 @@ jobs:
           make clean && make
 
       - name: Package binary
-        run: |
-          mkdir -p dist
-          cp build/linmond dist/
-          cp linmond.service dist/
-          cp linmond.logrotate dist/
-          cp linmon.conf.example dist/
-          cp README.md dist/
-          cd dist
-          tar -czf ../linmond-ubuntu-24.04-amd64.tar.gz *
+        run: bash scripts/package-release.sh linmond-ubuntu-24.04-amd64.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -95,15 +87,7 @@ jobs:
           make clean && make
 
       - name: Package binary
-        run: |
-          mkdir -p dist
-          cp build/linmond dist/
-          cp linmond.service dist/
-          cp linmond.logrotate dist/
-          cp linmon.conf.example dist/
-          cp README.md dist/
-          cd dist
-          tar -czf ../linmond-ubuntu-26.04-amd64.tar.gz *
+        run: bash scripts/package-release.sh linmond-ubuntu-26.04-amd64.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -150,15 +134,7 @@ jobs:
           make clean && make
 
       - name: Package binary
-        run: |
-          mkdir -p dist
-          cp build/linmond dist/
-          cp linmond.service dist/
-          cp linmond.logrotate dist/
-          cp linmon.conf.example dist/
-          cp README.md dist/
-          cd dist
-          tar -czf ../linmond-rhel9-x86_64.tar.gz *
+        run: bash scripts/package-release.sh linmond-rhel9-x86_64.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -205,15 +181,7 @@ jobs:
           make clean && make
 
       - name: Package binary
-        run: |
-          mkdir -p dist
-          cp build/linmond dist/
-          cp linmond.service dist/
-          cp linmond.logrotate dist/
-          cp linmon.conf.example dist/
-          cp README.md dist/
-          cd dist
-          tar -czf ../linmond-rhel10-x86_64.tar.gz *
+        run: bash scripts/package-release.sh linmond-rhel10-x86_64.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

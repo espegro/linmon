@@ -6,7 +6,7 @@
 --   RHEL:   sudo yum install clickhouse-server clickhouse-client
 --
 -- Usage:
---   clickhouse-client < extras/clickhouse/schema.sql
+--   clickhouse-client --multiquery < extras/clickhouse/schema.sql
 --
 -- Documentation: https://clickhouse.com/docs
 
@@ -56,6 +56,35 @@ CREATE TABLE IF NOT EXISTS linmon.events
     -- Process exit (process_exit events)
     exit_code Nullable(Int32),
 
+    -- Process signals, syscall outcomes, UDP metadata and daemon events
+    signal Nullable(UInt32),
+    signal_name Nullable(String),
+    signal_num Nullable(UInt32),
+    requested_bytes Nullable(UInt64),
+    bytes_written Nullable(UInt64),
+    result Nullable(Int64),
+    outcome Nullable(String),
+    operation_phase Nullable(String),
+    bytes_received Nullable(Int64),
+    peer_known Nullable(UInt8),
+    vsock_scid Nullable(UInt32),
+    vsock_dcid Nullable(UInt32),
+    device Nullable(String),
+    write_access Nullable(UInt8),
+    version Nullable(String),
+    daemon_sha256 Nullable(String),
+    config_sha256 Nullable(String),
+    sender_pid Nullable(Int32),
+    sender_uid Nullable(UInt32),
+    message Nullable(String),
+    severity Nullable(String),
+    attack_technique Nullable(String),
+    attack_name Nullable(String),
+    last_seq_before_deletion Nullable(UInt64),
+    events_lost Nullable(UInt64),
+    recovery_seq Nullable(UInt64),
+    seq_gap Nullable(UInt64),
+
     -- File events
     flags Nullable(UInt32),
 
@@ -94,7 +123,7 @@ CREATE TABLE IF NOT EXISTS linmon.events
 
     -- v1.4.0/v1.4.1 additions
     persistence_type LowCardinality(Nullable(String)),  -- cron, systemd, shell_profile, init, autostart
-    tamper_type LowCardinality(Nullable(String)),       -- truncate, delete
+    tamper_type LowCardinality(Nullable(String)),       -- truncate, delete, rename
     suid Nullable(UInt8),                                -- SUID bit set
     sgid Nullable(UInt8),                                -- SGID bit set
     mode Nullable(UInt32),                               -- Full file mode for SUID events
@@ -114,15 +143,15 @@ CREATE TABLE IF NOT EXISTS linmon.events
 )
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (hostname, type, timestamp, pid)
-TTL timestamp + INTERVAL 90 DAY  -- Auto-delete events older than 90 days
+ORDER BY (hostname, type, timestamp, ifNull(pid, 0))
+TTL toDateTime(timestamp) + INTERVAL 90 DAY  -- Auto-delete events older than 90 days
 SETTINGS index_granularity = 8192;
 
 -- Create materialized view for fast process execution queries
 CREATE MATERIALIZED VIEW IF NOT EXISTS linmon.process_exec_mv
 ENGINE = SummingMergeTree()
-PARTITION BY toYYYYMM(timestamp)
-ORDER BY (hostname, comm, toStartOfHour(timestamp))
+PARTITION BY toYYYYMM(hour)
+ORDER BY (hostname, ifNull(comm, ''), hour)
 AS SELECT
     hostname,
     comm,
@@ -137,8 +166,8 @@ GROUP BY hostname, comm, hour;
 -- Create materialized view for network connection statistics
 CREATE MATERIALIZED VIEW IF NOT EXISTS linmon.network_stats_mv
 ENGINE = SummingMergeTree()
-PARTITION BY toYYYYMM(timestamp)
-ORDER BY (hostname, type, toStartOfHour(timestamp))
+PARTITION BY toYYYYMM(hour)
+ORDER BY (hostname, type, hour)
 AS SELECT
     hostname,
     type,
@@ -147,14 +176,14 @@ AS SELECT
     uniqExact(daddr) as unique_destinations,
     uniqExact(dport) as unique_ports
 FROM linmon.events
-WHERE type IN ('net_connect_tcp', 'net_accept_tcp', 'net_send_udp')
+WHERE type IN ('net_connect_tcp', 'net_accept_tcp', 'net_send_udp', 'net_recv_udp')
 GROUP BY hostname, type, hour;
 
 -- Create materialized view for security event alerts
 CREATE MATERIALIZED VIEW IF NOT EXISTS linmon.security_alerts_mv
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(timestamp)
-ORDER BY (hostname, mitre_technique, timestamp)
+ORDER BY (hostname, ifNull(mitre_technique, ''), timestamp)
 AS SELECT
     timestamp,
     hostname,

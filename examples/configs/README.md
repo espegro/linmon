@@ -4,6 +4,10 @@ This directory contains example configurations optimized for different use cases
 
 ## Quick Selection Guide
 
+All volume, storage and CPU figures below are illustrative estimates. Measure
+your own workload before sizing retention or collectors. Rotation counts
+refer to archived files. The number of days depends on actual log volume.
+
 | Use Case | Configuration | Event Volume | CPU Overhead | Security Level |
 |----------|--------------|--------------|--------------|----------------|
 | Personal laptop/desktop | `desktop.conf` | 50-200/day | <1% | Medium |
@@ -18,10 +22,10 @@ This directory contains example configurations optimized for different use cases
 **Best for:** Developer laptops, personal desktops, home office systems
 
 **Key features:**
-- Monitors only the logged-in user (UID >= 1000)
+- Uses a minimum UID of 1000, including background processes and other matching accounts
 - Filters browser/IDE thread noise with `ignore_threads = true`
 - Disables file monitoring (too noisy for development)
-- Network monitoring limited to external connections
+- Excludes selected local and private IPv4 ranges from TCP monitoring
 - Selective security detections (excludes debuggers, dev tools)
 
 **Event volume:** 50-200 events/day
@@ -36,7 +40,7 @@ This directory contains example configurations optimized for different use cases
 
 **When NOT to use:**
 - Production servers (insufficient security monitoring)
-- Multi-user systems (only monitors human users)
+- Systems needing visibility into accounts below UID 1000
 
 ### bastion.conf - SSH Login Server
 **Best for:** SSH bastion hosts, jump servers, privileged access workstations
@@ -47,7 +51,7 @@ This directory contains example configurations optimized for different use cases
 - Network monitoring for lateral movement
 - All core security detections enabled
 - Frequent integrity checkpoints (15 minutes)
-- Extended log retention (30 days)
+- Up to 30 rotated files of approximately 100 MiB each
 
 **Event volume:** 200-1000 events/day
 **Performance:** 1-3% CPU overhead
@@ -127,10 +131,10 @@ This directory contains example configurations optimized for different use cases
 **WARNING:** Generates VERY HIGH event volume (5,000-50,000+ events/day)
 
 **Key features:**
-- ALL monitoring enabled (processes, files, network, UDP, vsock)
-- NO filtering (all users, all processes, all networks)
-- ALL security detections enabled
-- Logs process exit events (complete audit trail)
+- High-volume monitoring enabled (processes, files, network, UDP, vsock)
+- No explicit process or network exclusions and no UID threshold
+- Enables the optional security monitors
+- Logs process exits. Rate limits and ring buffer drops can leave gaps.
 - Very frequent integrity checkpoints (5 minutes)
 - Massive log retention (500MB files, 50 rotations)
 
@@ -158,22 +162,10 @@ This directory contains example configurations optimized for different use cases
 
 ## Installation
 
-1. Choose the appropriate configuration for your use case
-2. Copy to `/etc/linmon/linmon.conf`:
-   ```bash
-   sudo cp examples/configs/server.conf /etc/linmon/linmon.conf
-   sudo chown root:linmon /etc/linmon/linmon.conf
-   sudo chmod 0640 /etc/linmon/linmon.conf
-   ```
-3. Adjust any host-specific values (paths, UIDs, network ranges)
-4. Validate before applying it:
-   ```bash
-   sudo linmond --check-config -c /etc/linmon/linmon.conf
-   ```
-5. Reload LinMon:
-   ```bash
-   sudo systemctl reload linmond
-   ```
+Choose a profile and follow the [configuration update procedure](../../INSTALL.md#1-configure-linmon).
+In the staging step set `source_file=examples/configs/server.conf` or the profile
+you selected. Review UID ranges, paths and network exclusions before validating.
+The installer may have marked the live file immutable.
 
 ## Customization
 
@@ -181,7 +173,7 @@ All configurations can be customized. Common adjustments:
 
 ### UID Filtering
 ```ini
-# Desktop: Only monitor human users
+# Desktop: include UIDs of 1000 and above
 min_uid = 1000
 
 # Server: Monitor all users including root
@@ -193,7 +185,7 @@ min_uid = 0
 # Filter all private networks (bastion hosts: DON'T do this)
 ignore_networks = 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
 
-# Only filter localhost (maximum visibility)
+# Exclude IPv4 loopback from TCP and outgoing UDP
 ignore_networks = 127.0.0.0/8
 ```
 
@@ -222,8 +214,7 @@ After applying a new configuration:
 
 1. Monitor event volume:
    ```bash
-   sudo journalctl -u linmond -f
-   sudo tail -f /var/log/linmon/events.json | wc -l
+   sudo timeout 60 tail -n 0 -F /var/log/linmon/events.json | wc -l
    ```
 
 2. Check for errors:
@@ -239,10 +230,10 @@ After applying a new configuration:
 4. Verify expected events are logged:
    ```bash
    # Test process monitoring
-   echo "test" > /tmp/test.txt
+   /usr/bin/true
 
    # Check logs
-   sudo tail /var/log/linmon/events.json | jq 'select(.comm == "bash")'
+   sudo tail -100 /var/log/linmon/events.json | jq 'select(.type == "process_exec" and .comm == "true")'
    ```
 
 ## Tuning for Your Environment

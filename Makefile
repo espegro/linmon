@@ -65,7 +65,7 @@ TEST_BINS := $(patsubst $(TEST_DIR)/%.c,$(TEST_BIN_DIR)/%,$(TEST_SOURCES))
 TEST_CFLAGS := -Wall -Wextra -O2 -g $(INCLUDES) -DLINMON_TEST_BUILD
 
 # Targets
-.PHONY: all clean install uninstall test
+.PHONY: all clean install uninstall test test-docs
 
 all: $(BUILD_DIR)/$(DAEMON)
 
@@ -132,6 +132,11 @@ $(TEST_BIN_DIR)/test_rotation: $(TEST_DIR)/test_rotation.c $(filter-out $(SRC_DI
 $(TEST_BINS): $(wildcard $(SRC_DIR)/*.h) $(BPF_DIR)/common.h $(TEST_DIR)/test_framework.h
 
 -include $(DAEMON_OBJECTS:.o=.d)
+
+test-docs: $(BUILD_DIR)/$(DAEMON) $(TEST_BIN_DIR)/test_config
+	@LINMON_TEST_MODE=1 $(TEST_BIN_DIR)/test_config linmon.conf linmon.conf.example examples/configs/*.conf
+	@python3 tests/check_examples.py $(BUILD_DIR)/$(DAEMON)
+	@for script in install.sh log-rotation-install.sh scripts/package-release.sh; do bash -n $$script || exit 1; done
 
 test: $(TEST_BINS)
 	@echo ""

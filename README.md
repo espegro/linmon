@@ -7,9 +7,9 @@ LinMon is a system monitoring service for Linux (Ubuntu/RHEL) that logs interact
 ## Features
 
 ### Core Monitoring
-- **Process Monitoring**: Track execution and termination with full command-line arguments
+- **Process Monitoring**: Track execution and termination with optional best-effort command-line capture
 - **Network Monitoring**: TCP connections (connect/accept), UDP traffic with IPv4/IPv6 support, and vsock (VM/container) communication
-- **File Monitoring**: Track file create, modify, delete operations
+- **File Monitoring**: Track create, modify and delete attempts and descriptor write results
 - **Privilege Escalation**: Detect setuid, setgid, and sudo usage
 
 ### Container Support
@@ -21,10 +21,10 @@ LinMon is a system monitoring service for Linux (Ubuntu/RHEL) that logs interact
 - **Correlation**: Namespace inodes enable tracking processes across container boundaries
 
 ### Advanced Filtering
-- **UID/GID Filtering**: Configurable to ignore system users (default: UID < 1000)
+- **UID filtering** applies a configurable range. The production profile starts at UID 0.
 - **TTY Filtering**: Optional filtering to only log interactive terminal sessions
 - **Process Filtering**: Whitelist/blacklist by process name
-- **Network CIDR Filtering**: Ignore traffic to private networks (kernel-level filtering)
+- **Network CIDR filtering** excludes selected IPv4 TCP peers and UDP send destinations in the kernel.
 - **File Path Filtering**: Ignore /tmp, /proc, /sys by prefix matching
 - **Thread Filtering**: Optionally ignore threads, only log main processes
 - **Rate Limiting**: Token bucket algorithm (50 burst, 200 events/sec per UID) prevents flooding
@@ -45,7 +45,7 @@ LinMon is a system monitoring service for Linux (Ubuntu/RHEL) that logs interact
 - **eBPF/CO-RE**: Compile once, run everywhere (kernel >= 5.8)
 - **Low Overhead**: Efficient kernel-space filtering minimizes performance impact
 - **Username Resolution**: Cached UID→username lookups (256 entry cache)
-- **File Hash Caching**: LRU cache (1000 entries) for binary hashes
+- **File Hash Caching**: Cache (10,000 entries by default) for binary hashes
 - **Package Cache**: Persistent disk cache (10k entries) for package lookups
 - **Log Rotation**: Built-in rotation (100MB, 10 files) or external logrotate support
 - **Config Reload**: SIGHUP support for live config updates without restart
@@ -59,10 +59,8 @@ LinMon consists of two main components:
 
 ### Core vs Optional Features
 
-**LinMon core has zero runtime dependencies** - it works completely standalone after installation. All monitoring features (process, network, file, privilege escalation, security events) require only:
-- Linux kernel >= 5.8 with BTF support (standard on Ubuntu 24.04, RHEL 9+)
-- Standard C library (glibc/musl)
-- No external packages, agents, or services
+LinMon writes JSON directly to disk. The packaged daemon uses shared
+[libraries](#runtime-requirements-deployed-binary) and systemd. Log forwarding is optional.
 
 **Optional enhancements** are available in the `extras/` directory:
 - **LKRG integration** - Rootkit prevention and kernel integrity checking (requires `lkrg-dkms` package)
@@ -82,67 +80,46 @@ See **[extras/README.md](extras/README.md)** for optional feature documentation.
 
 ### Pre-built Binaries (Recommended)
 
-Download the latest release for your distribution:
+Choose one x86-64 asset from the [latest release](https://github.com/espegro/linmon/releases/latest).
 
-**Ubuntu 24.04**:
+| Host | Archive |
+|---|---|
+| Ubuntu 24.04 | `linmond-ubuntu-24.04-amd64.tar.gz` |
+| Ubuntu 26.04 | `linmond-ubuntu-26.04-amd64.tar.gz` |
+| RHEL / Rocky Linux 9 | `linmond-rhel9-x86_64.tar.gz` |
+| RHEL / Rocky Linux 10 | `linmond-rhel10-x86_64.tar.gz` |
+
+Install the [runtime dependencies](#runtime-requirements-deployed-binary) first.
+Run these commands as a regular user, substituting the archive for your host.
+Each archive contains files at the top level, so extract into an empty directory.
+
 ```bash
-# Download latest release
-wget https://github.com/espegro/linmon/releases/latest/download/linmond-ubuntu-24.04-amd64.tar.gz
-
-# Extract
-tar -xzf linmond-ubuntu-24.04-amd64.tar.gz
-
-# Install (requires root)
-cd linmond-ubuntu-24.04-amd64
-sudo cp linmond /usr/local/sbin/
-sudo cp linmond.service /etc/systemd/system/
-sudo mkdir -p /etc/linmon /var/log/linmon
-sudo cp linmon.conf.example /etc/linmon/linmon.conf
-
-# Enable and start
-sudo systemctl daemon-reload
-sudo systemctl enable --now linmond
-
-# Verify
-sudo systemctl status linmond
+archive=linmond-ubuntu-24.04-amd64.tar.gz
+mkdir linmon-release && cd linmon-release &&
+  curl -fLO "https://github.com/espegro/linmon/releases/latest/download/$archive" &&
+  tar -xzf "$archive" &&
+  ./linmond --version
 ```
 
-**RHEL 9 / Rocky Linux 9**:
+**For v1.11.1**, follow the [manual installation steps](https://github.com/espegro/linmon/blob/main/INSTALL.md#method-3-manual-installation)
+from the extracted directory. That release ships only the example configuration
+and lacks the installer. For an upgrade from an existing source installation,
+use the source installer to preserve the active configuration.
+
+**For archives containing `install.sh`**, run the installer from the extracted
+directory and accept the prompt to start the service on a new host.
+
 ```bash
-# Download latest release
-wget https://github.com/espegro/linmon/releases/latest/download/linmond-rhel9-x86_64.tar.gz
-
-# Extract and install (same steps as Ubuntu)
-tar -xzf linmond-rhel9-x86_64.tar.gz
-cd linmond-rhel9-x86_64
-# ... (same installation steps as above)
-
-# IMPORTANT: If SELinux is enabled, fix contexts
-sudo restorecon -Rv /usr/local/sbin/linmond /var/log/linmon /var/cache/linmon
+sudo ./install.sh
+sudo systemctl status linmond --no-pager
 ```
-
-**RHEL 10 / Rocky Linux 10**:
-```bash
-# Download latest release
-wget https://github.com/espegro/linmon/releases/latest/download/linmond-rhel10-x86_64.tar.gz
-
-# Extract and install (same steps as Ubuntu)
-tar -xzf linmond-rhel10-x86_64.tar.gz
-cd linmond-rhel10-x86_64
-# ... (same installation steps as above)
-
-# IMPORTANT: If SELinux is enabled, fix contexts
-sudo restorecon -Rv /usr/local/sbin/linmond /var/log/linmon /var/cache/linmon
-```
-
-> **Note**: On RHEL/Rocky with SELinux enabled, the binary needs correct SELinux contexts. The installer handles this automatically, but if you encounter issues, see **[INSTALL.md](INSTALL.md)** SELinux section.
 
 ### Build from Source
 
 **Quick Start**:
 ```bash
 # Install dependencies (Ubuntu)
-sudo apt-get install -y clang llvm libbpf-dev libelf-dev \
+sudo apt-get install -y build-essential clang llvm libbpf-dev libelf-dev \
     zlib1g-dev libssl-dev libcap-dev linux-tools-generic
 
 # Build and install
@@ -155,15 +132,21 @@ For detailed installation instructions including RHEL/Rocky setup, manual instal
 ## Requirements
 
 ### Runtime Requirements (Deployed Binary)
-- Linux kernel >= 5.8 (with BTF support)
-  - Ubuntu 24.04: ✅ kernel 6.8+ (tested)
-  - RHEL 9 / Rocky 9: ✅ kernel 5.14+ (tested - minor SELinux limitations)
-  - RHEL 10 / Rocky 10: ✅ kernel 6.12+ (tested - full support)
-- **No external packages required** - LinMon works standalone after installation
+Use Linux 5.8 or newer with BTF and systemd. The x86-64 binaries link to
+glibc, libbpf.so.1, libcrypto.so.3 and libcap.so.2. The RHEL builds also
+link directly to libelf.so.1 and libz.so.1.
+
+```bash
+# Ubuntu 24.04 or 26.04
+sudo apt-get install libbpf1 libssl3t64 libcap2 libcap2-bin e2fsprogs curl
+
+# RHEL / Rocky Linux 9 or 10
+sudo dnf install libbpf openssl-libs libcap elfutils-libelf zlib e2fsprogs curl
+```
 
 ### Build Dependencies (Compile from Source)
 
-The following packages are only needed if building from source. Pre-built binaries have no runtime dependencies beyond the kernel.
+Compiling the eBPF program and daemon also requires a compiler, bpftool and development headers.
 
 See **[INSTALL.md](INSTALL.md)** for complete dependency lists for Ubuntu and RHEL.
 
@@ -172,7 +155,7 @@ See **[INSTALL.md](INSTALL.md)** for complete dependency lists for Ubuntu and RH
 Validate configuration without loading any eBPF programs:
 
 ```bash
-sudo linmond --check-config -c /etc/linmon/linmon.conf
+sudo /usr/local/sbin/linmond --check-config -c /etc/linmon/linmon.conf
 ```
 
 Parsing is fail-closed: malformed lines, unknown keys, and invalid values
@@ -186,37 +169,25 @@ best-effort enrichment of processes that predate daemon startup.
 
 ### Quick Start with Example Configurations
 
-LinMon provides pre-configured examples for common use cases. Choose the one that matches your environment:
+The installer uses `linmon.conf` on a new host and preserves an existing
+configuration. The reference `linmon.conf.example` enables process exit events,
+leaves the IPv4 exclusion list empty and disables several optional security
+monitors that the production profile enables. Review the differences before
+switching profiles.
 
-| Configuration | Use Case | Event Volume | CPU Overhead |
-|--------------|----------|--------------|--------------|
-| `desktop.conf` | Personal laptop/desktop | 50-200/day | <1% |
-| `bastion.conf` | SSH bastion/jump server | 200-1000/day | 1-3% |
-| `server.conf` | Web/app/database server | 200-500/day | 0.5-2% |
-| `container-host.conf` | Docker/Kubernetes host | 500-2000/day | 2-5% |
-| `paranoid.conf` | Maximum security/forensics | 5000-50000+/day | 5-20% |
+| Configuration | Intended use |
+|---|---|
+| `desktop.conf` | Workstation, UID threshold 1000 |
+| `bastion.conf` | SSH jump server, internal TCP visibility |
+| `server.conf` | Application host, reduced file noise |
+| `container-host.conf` | Container host, namespace and vsock monitoring |
+| `paranoid.conf` | Short-term investigation, high event volume |
 
-**Installation:**
-```bash
-sudo mkdir -p /etc/linmon
-sudo cp examples/configs/server.conf /etc/linmon/linmon.conf
-sudo chown root:linmon /etc/linmon/linmon.conf
-sudo chmod 0640 /etc/linmon/linmon.conf
-sudo linmond --check-config -c /etc/linmon/linmon.conf
-sudo systemctl reload linmond
-```
-
-See **[examples/configs/README.md](examples/configs/README.md)** for detailed descriptions and tuning guidance.
+See the [profile guide](examples/configs/README.md) and the
+[configuration update procedure](INSTALL.md#1-configure-linmon) for validating
+a profile and safely replacing an immutable configuration.
 
 ### Manual Configuration
-
-Create `/etc/linmon/linmon.conf` from the example:
-
-```bash
-sudo mkdir -p /etc/linmon
-sudo cp linmon.conf.example /etc/linmon/linmon.conf
-sudo vi /etc/linmon/linmon.conf
-```
 
 Key configuration options:
 - `min_uid=1000` - Only log users with UID >= 1000 (ignore system users)
@@ -242,6 +213,9 @@ Key configuration options:
 Events are logged to `/var/log/linmon/events.json` in JSON Lines format (one JSON object per line).
 
 ### Example Log Output
+
+Examples show selected fields. A `priv_sudo` record identifies the launcher.
+Use related `process_exec` events to investigate which command ran.
 
 #### Process Execution (Interactive Shell)
 ```json
@@ -300,8 +274,6 @@ Events are logged to `/var/log/linmon/events.json` in JSON Lines format (one JSO
   "uid": 1000,
   "username": "alice",
   "comm": "curl",
-  "family": 2,
-  "protocol": 6,
   "saddr": "192.168.1.100",
   "daddr": "142.250.74.110",
   "sport": 54321,
@@ -327,8 +299,7 @@ Events are logged to `/var/log/linmon/events.json` in JSON Lines format (one JSO
   "saddr": "3",
   "daddr": "2",
   "sport": 12345,
-  "dport": 2049,
-  "family": 40
+  "dport": 2049
 }
 ```
 
@@ -344,7 +315,7 @@ Events are logged to `/var/log/linmon/events.json` in JSON Lines format (one JSO
   "old_uid": 1000,
   "new_uid": 0,
   "comm": "sudo",
-  "target_comm": "/usr/bin/apt"
+  "target": "/usr/bin/sudo"
 }
 ```
 
@@ -506,7 +477,7 @@ grep '"type":"net_connect_tcp"' /var/log/linmon/events.json | \
 
 ### Integration with Monitoring Systems
 
-LinMon integrates with SIEM and log aggregation platforms for multi-host deployments. All events include a `hostname` field for aggregating logs across multiple systems.
+LinMon integrates with SIEM and log aggregation platforms for multi-host deployments. The Vector example adds a hostname to records that lack one, including daemon lifecycle events.
 
 **Ready-to-use integrations** (see `extras/` directory):
 - **Vector.dev + ClickHouse** (recommended): High-performance data pipeline with columnar OLAP storage
@@ -514,14 +485,17 @@ LinMon integrates with SIEM and log aggregation platforms for multi-host deploym
 - **Vector.dev + Elasticsearch**: High-performance alternative to Filebeat
 - **Splunk HEC**: Commercial SIEM integration (coming soon)
 
-**Quick Start - Vector.dev + ClickHouse**:
+**Vector and ClickHouse for a new database**
+
+For an existing table, [apply the migration](extras/README.md#option-1-vectordev--clickhouse-recommended)
+before switching Vector configurations.
 ```bash
 # Install Vector and ClickHouse
 curl -sSfL https://sh.vector.dev | bash -s -- -y
 sudo apt-get install clickhouse-server clickhouse-client
 
 # Create database schema
-clickhouse-client < extras/clickhouse/schema.sql
+clickhouse-client --multiquery < extras/clickhouse/schema.sql
 
 # Start Vector pipeline
 vector --config extras/vector/vector.toml
@@ -610,16 +584,9 @@ See **[extras/rsyslog-remote.conf](extras/rsyslog-remote.conf)** for:
 
 ### Full Syslog Integration
 
-To log **all** events to syslog (in addition to the JSON file), enable `log_to_syslog`:
+To log **all** events to syslog (in addition to the JSON file), enable `log_to_syslog` using the [configuration update procedure](INSTALL.md#1-configure-linmon).
 
 ```bash
-# Edit config
-sudo vi /etc/linmon/linmon.conf
-# Set: log_to_syslog = true
-
-# Reload config
-sudo systemctl reload linmond
-
 # View all events in journald
 sudo journalctl -t linmond -f
 ```
@@ -632,6 +599,9 @@ When enabled, all events (process, network, file, privilege, security) are logge
 **Note**: This can generate significant syslog volume on busy systems.
 
 ### Reload Configuration
+
+[Validate the candidate and check the immutable flag](INSTALL.md#1-configure-linmon) before replacing the active file.
+
 ```bash
 # After editing /etc/linmon/linmon.conf
 sudo systemctl reload linmond
@@ -646,21 +616,20 @@ sudo pkill -HUP linmond
 ```bash
 # Check UID filtering
 id  # Your UID should be >= min_uid in config
-grep min_uid /etc/linmon/linmon.conf
+sudo grep min_uid /etc/linmon/linmon.conf
 
 # Test with known activity
 ls /tmp
-grep "$(whoami)" /var/log/linmon/events.json | tail -5
+sudo grep "$(whoami)" /var/log/linmon/events.json | tail -5
 ```
 
 **Too many events**:
 ```bash
 # Find noisy processes
-jq -r '.comm' /var/log/linmon/events.json | sort | uniq -c | sort -rn | head -20
+sudo jq -r '.comm' /var/log/linmon/events.json | sort | uniq -c | sort -rn | head -20
 
 # Add to ignore_processes in config
-sudo vi /etc/linmon/linmon.conf  # Add: ignore_processes = chrome,firefox
-sudo systemctl reload linmond
+# Use the configuration update procedure above to set ignore_processes = chrome,firefox
 ```
 
 See **[MONITORING.md](MONITORING.md)** for complete troubleshooting guide.

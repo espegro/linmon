@@ -1,0 +1,31 @@
+name: Documentation and examples
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libelf-dev libbpf-dev linux-tools-generic libssl-dev libcap-dev zlib1g-dev
+      - name: Check configuration files, log examples and release archive
+        run: make -j2 test-docs
+      - name: Smoke-test the packaged installer on the disposable runner
+        run: |
+          bash scripts/package-release.sh "$RUNNER_TEMP/linmon.tar.gz"
+          mkdir "$RUNNER_TEMP/linmon"
+          tar -xzf "$RUNNER_TEMP/linmon.tar.gz" -C "$RUNNER_TEMP/linmon"
+          printf 'n\n' | sudo "$RUNNER_TEMP/linmon/install.sh"
+          cmp build/linmond /usr/local/sbin/linmond
+          sudo cmp linmon.conf /etc/linmon/linmon.conf
+          sudo /usr/local/sbin/linmond --check-config -c /etc/linmon/linmon.conf
+          sudo -u linmon test -w /var/log/linmon/events.json
+          sudo -u linmon test -w /var/cache/linmon

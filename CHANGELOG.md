@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Include the installer, rotation helper, production defaults and profile
+  examples in binary releases. Preserve the top-level `linmond` path.
+- Document the manual v1.11.1 installation and validated config replacement.
+- Align log examples and the Vector/ClickHouse pipeline with process signals,
+  descriptor write results and UDP receives. Apply
+  `extras/clickhouse/upgrade-1.11.sql` to existing tables before updating Vector.
+- Check shipped profiles, example records and binary archive contents in CI.
+
 ## [1.11.1] - 2026-12-12
 
 ### Fixed

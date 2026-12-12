@@ -54,10 +54,10 @@ grep '"type":"process_exec"' /var/log/linmon/events.json | \
 
 ## Event Types
 
-LinMon logs the following event types:
+The examples show selected fields. Optional fields depend on configuration and available metadata.
 
 ### Process Events
-- `process_exec` - Process execution (fork/exec)
+- `process_exec` - Process execution (exec)
 - `process_exit` - Process termination
 
 **Fields**:
@@ -75,14 +75,28 @@ LinMon logs the following event types:
   "filename": "/usr/bin/bash",
   "cmdline": "/bin/bash -c ls",
   "sha256": "abc123...",
-  "package": "bash",
-  "pkg_modified": false
+  "package": "bash"
 }
 ```
 
 **Package Verification Fields** (requires `verify_packages = true`):
 - `package` - Package name if binary belongs to system package (dpkg/rpm), or `null` if not from a package
 - `pkg_modified` - Only present and `true` if file was modified since package installation
+
+#### Process termination
+
+Enable both `monitor_processes` and `monitor_process_exit`. Since 1.11.1,
+`exit_code` is the decoded exit status. A process killed by a signal has
+a numeric `signal` instead. Older versions logged the raw wait status.
+Daemon lifecycle records use a signal name and a separate `signal_num`.
+
+```json
+{"type":"process_exit","pid":12345,"comm":"bash","exit_code":2}
+```
+
+```json
+{"type":"process_exit","pid":12346,"comm":"sleep","signal":15}
+```
 
 ### Network Events
 - `net_connect_tcp` - Outbound TCP connection
@@ -91,7 +105,12 @@ LinMon logs the following event types:
 - `net_recv_udp` - Successful UDP receive, with peer/local endpoints and byte count
 - `net_vsock_connect` - vsock (VM/container) connection (requires `monitor_vsock=true`)
 
-**Fields (TCP/UDP)**:
+Use `type` to distinguish TCP, UDP and vsock. The network logger omits
+`family` and `protocol`. The IPv4 exclusion list accepts up to 16 CIDRs and
+applies to TCP peer addresses and UDP send destinations. UDP receive,
+IPv6 and vsock events do not use that list.
+
+**Fields (TCP/UDP)**
 ```json
 {
   "timestamp": "2024-11-30T10:15:30.123Z",
@@ -103,8 +122,7 @@ LinMon logs the following event types:
   "saddr": "192.168.1.100",
   "daddr": "1.1.1.1",
   "sport": 54321,
-  "dport": 443,
-  "family": 2
+  "dport": 443
 }
 ```
 
@@ -113,7 +131,11 @@ and `sport` identify the sender when available, while `daddr` and `dport` identi
 the local socket endpoint. `bytes_received` is the receive syscall's return value.
 `peer_known` is false when the socket/API did not expose a remote endpoint.
 
-**Fields (vsock)**:
+```json
+{"type":"net_recv_udp","saddr":"192.0.2.10","sport":53,"daddr":"192.0.2.20","dport":54000,"bytes_received":86,"peer_known":true}
+```
+
+**Fields (vsock)**
 ```json
 {
   "timestamp": "2024-12-28T19:15:42.123Z",
@@ -125,8 +147,7 @@ the local socket endpoint. `bytes_received` is the receive syscall's return valu
   "saddr": "3",
   "daddr": "2",
   "sport": 12345,
-  "dport": 2049,
-  "family": 40
+  "dport": 2049
 }
 ```
 
@@ -176,7 +197,7 @@ Example descriptor-write event:
 ### Privilege Events
 - `priv_setuid` - UID change (e.g., su, sudo)
 - `priv_setgid` - GID change
-- `priv_sudo` - sudo command execution
+- `priv_sudo` - Execution of sudo, su or pkexec
 
 **Fields**:
 ```json
@@ -191,9 +212,13 @@ Example descriptor-write event:
   "old_gid": 1000,
   "new_gid": 0,
   "comm": "sudo",
-  "target": "apt"
+  "target": "/usr/bin/sudo"
 }
 ```
+
+For `priv_sudo`, `target` is the launcher filename. The event alone does
+not establish that authentication succeeded. Inspect subsequent `process_exec`
+records for the actual command and effective context.
 
 ### Security Events (MITRE ATT&CK)
 
@@ -377,7 +402,7 @@ Detects attempts to cover tracks by deleting or truncating log files in `/var/lo
 }
 ```
 
-**tamper_type values**: `truncate` (O_TRUNC via `> file`), `delete` (unlink/rm)
+**Tamper types** include `truncate`, `delete` and `rename`.
 
 **Example - Log Truncation**:
 ```json
@@ -408,7 +433,7 @@ Detects attempts to cover tracks by deleting or truncating log files in `/var/lo
 }
 ```
 
-**Note**: Operations by whitelisted log managers (logrotate, rsyslogd, systemd-journal, syslog-ng, auditd, linmond) are NOT logged as security events - they appear as regular file operations instead.
+**Note**: Operations by whitelisted log managers (logrotate, rsyslogd, systemd-journal, syslog-ng, auditd, linmond) are NOT logged as security events - eligible file operations may appear when file monitoring is enabled.
 
 #### Persistence Mechanism Detection (T1053, T1547)
 - `security_persistence` - Write attempts to persistence locations
@@ -946,7 +971,7 @@ tail -F /var/log/linmon/events.json | while read -r line; do
     if echo "$line" | jq -e '.type == "priv_sudo" and .new_uid == 0' >/dev/null; then
         user=$(echo "$line" | jq -r .old_username)
         target=$(echo "$line" | jq -r .target)
-        logger -t linmon-alert "ALERT: User $user executed sudo $target"
+        logger -t linmon-alert "ALERT: User $user launched $target"
     fi
 
     # Alert on SSH from unexpected IPs
@@ -1091,7 +1116,7 @@ grep "$(whoami)" /var/log/linmon/events.json | tail -5
 
 # 4. Check UID filtering
 id  # Check your UID
-grep min_uid /etc/linmon/linmon.conf  # Should be <= your UID
+sudo grep min_uid /etc/linmon/linmon.conf  # Should be <= your UID
 ```
 
 ### Too Many Events
@@ -1101,64 +1126,43 @@ grep min_uid /etc/linmon/linmon.conf  # Should be <= your UID
 jq -r '.comm' /var/log/linmon/events.json | \
   sort | uniq -c | sort -rn | head -20
 
-# 2. Add to ignore_processes in config
-echo "ignore_processes = chrome,firefox,systemd" | \
-  sudo tee -a /etc/linmon/linmon.conf
-
-# 3. Reload config
-sudo systemctl reload linmond
-
-# 4. Enable thread filtering
-sudo sed -i 's/ignore_threads = false/ignore_threads = true/' /etc/linmon/linmon.conf
-sudo systemctl reload linmond
 ```
+
+Review `ignore_processes` and `ignore_threads` using the
+[configuration update procedure](INSTALL.md#1-configure-linmon).
+Edit the existing setting once and validate before reloading.
 
 ### Log Rotation Issues
 
 ```bash
-# 1. Test logrotate config
-sudo logrotate -d /etc/logrotate.d/linmond
-
-# 2. Force rotation
-sudo logrotate -f /etc/logrotate.d/linmond
-
-# 3. Check permissions
-ls -la /var/log/linmon/
-
-# 4. Verify reload worked
-sudo journalctl -u linmond | grep "reopened"
+mode=$(sudo /usr/local/sbin/linmond --print-log-rotation -c /etc/linmon/linmon.conf)
+echo "$mode"
+sudo ls -la /var/log/linmon/
+if [ "$mode" = external ]; then
+    sudo logrotate -d /etc/logrotate.d/linmond
+fi
 ```
+
+In internal mode, check `log_rotate_size` and `log_rotate_count`.
+A custom external rule covering the same file can cause double rotation.
+In external mode, verify that the rule sends SIGHUP after rotating.
 
 ### High CPU Usage
 
 ```bash
-# 1. Check event rate
-tail -f /var/log/linmon/events.json | pv -l -i 1 > /dev/null
-
-# 2. If too high, add filters to reduce event volume
-# eBPF rate limit: 200 events/sec/UID (50 burst)
-# Reduce by filtering in config
-
-# 3. Disable expensive features
-sudo sed -i 's/hash_binaries = true/hash_binaries = false/' /etc/linmon/linmon.conf
-sudo systemctl reload linmond
+sudo tail -n 0 -F /var/log/linmon/events.json | pv -l -i 1 > /dev/null
 ```
+
+Review event volume, file monitoring and binary hashing. The ordinary event
+quota is 200 events per second per UID with a burst of 50. Separate limits
+apply to security events. Check the journal for telemetry loss.
 
 ### Disk Full
 
-```bash
-# 1. Check log size
-du -sh /var/log/linmon/
-
-# 2. Adjust logrotate retention
-sudo vi /etc/logrotate.d/linmond
-# Change: rotate 30 → rotate 7 (keep only 7 days)
-
-# 3. Force cleanup
-sudo logrotate -f /etc/logrotate.d/linmond
-
-# 4. Consider reducing event volume (see "Too Many Events" above)
-```
+Inspect `sudo du -sh /var/log/linmon/`. For internal rotation adjust
+`log_rotate_count` and `log_rotate_size`. For external rotation review the
+`rotate` count in the logrotate rule. Both counts refer to archived files.
+Review existing archives separately when reducing retention.
 
 ## Best Practices
 

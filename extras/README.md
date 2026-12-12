@@ -132,13 +132,25 @@ See **[rsyslog-remote.conf](rsyslog-remote.conf)** for:
    sudo yum install clickhouse-server clickhouse-client
    ```
 
-3. Create ClickHouse schema:
+3. For a new database, create the table and views from the repository root.
    ```bash
-   clickhouse-client < extras/clickhouse/schema.sql
+   clickhouse-client --multiquery < extras/clickhouse/schema.sql
    ```
 
-4. Start Vector:
+   For an existing `linmon.events` table using the previous example schema,
+   add the 1.11 fields **before** switching Vector to the new configuration.
+
    ```bash
+   clickhouse-client --multiquery < extras/clickhouse/upgrade-1.11.sql
+   ```
+
+   This migration is additive and repeatable. Existing rows have NULL in
+   the new columns. Existing materialized views are unchanged. Query the
+   base table for UDP receives if your old network view omits them.
+
+4. Validate and start Vector. Ensure it can read the log and write its data directory.
+   ```bash
+   vector validate --no-environment extras/vector/vector.toml
    vector --config extras/vector/vector.toml
    ```
 
@@ -147,6 +159,17 @@ See **[rsyslog-remote.conf](rsyslog-remote.conf)** for:
    clickhouse-client
    SELECT * FROM linmon.events LIMIT 10;
    ```
+
+The ClickHouse transform maps `priv_sudo.target` to the existing `target_comm`
+column and stores numeric process signals in `signal`. Daemon signal names
+go into `signal_name`, alongside `signal_num`. vsock CIDs use `vsock_scid` and
+`vsock_dcid`. Container and authentication fields are flattened for the table.
+`fd_write` belongs to the file category. The sink rejects unknown fields, so
+update the table before deploying a logger with new fields.
+
+To exercise the example locally with Vector and ClickHouse on PATH, run
+`python3 -B tests/check_pipeline.py` from the repository root. This uses
+standard input, standard output and a temporary ClickHouse Local database.
 
 **Why ClickHouse?**
 - Columnar storage optimized for analytics queries
