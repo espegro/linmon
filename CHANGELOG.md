@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-12
+
+### Fixed
+
+- Match IPv4 CIDRs in network byte order. A filter for `10.0.0.0/8` now
+  matches `10.1.2.3` and leaves `192.0.2.10` visible.
+- Check enabled process, file and network monitors before charging the shared
+  per-user event quota. Read-only opens no longer consume that quota. Log
+  deletion alerts remain independent of regular file monitoring.
+- Parse complete comma-separated lists, including spaces after commas.
+  Reject malformed IPv4 CIDRs, lists over 16 networks, overlong values,
+  and invalid or overflowing rotation sizes during configuration validation.
+- Preserve valid UTF-8 in JSON, replace invalid bytes with U+FFFD and avoid
+  splitting escape sequences or multibyte characters when buffers fill.
+- Respect `log_rotate` during installation. With built-in rotation enabled,
+  remove only matching installer-managed logrotate rules. Preserve local edits.
+- Allow `make test` and `make clean` to run without bpftool.
+
+### Upgrade notes
+
+- Process exit records now report the decoded `exit_code` for normal exits
+  or the terminating `signal` for signal deaths in both JSON and syslog.
+  Update consumers that previously decoded the raw wait status.
+- Run `linmond --check-config -c /etc/linmon/linmon.conf` with the new binary
+  before a manual upgrade. Review any custom logrotate rule if built-in
+  rotation is enabled.
+
 ## [1.11.0] - 2026-12-04
 
 ### Added
@@ -1602,7 +1629,8 @@ Now you can see that curl (PID 12346) was started by bash (PPID 12345) in sessio
 - Systemd service integration
 - SIGHUP config reload support
 
-[Unreleased]: https://github.com/espegro/linmon/compare/v1.4.2...HEAD
+[Unreleased]: https://github.com/espegro/linmon/compare/v1.11.1...HEAD
+[1.11.1]: https://github.com/espegro/linmon/compare/v1.11.0...v1.11.1
 [1.4.2]: https://github.com/espegro/linmon/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/espegro/linmon/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/espegro/linmon/compare/v1.3.3...v1.4.0

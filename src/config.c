@@ -8,9 +8,65 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include <ctype.h>
+#include <arpa/inet.h>
+#include <stdint.h>
+#include "../bpf/common.h"
 
 #include "config.h"
 #include "utils.h"
+
+int parse_cidr(const char *cidr, struct network_cidr *out)
+{
+    char buf[64], *slash, *end;
+    struct in_addr addr;
+    unsigned long prefix;
+    uint32_t mask;
+    if (!cidr || !out || strlen(cidr) >= sizeof(buf)) return -EINVAL;
+    strcpy(buf, cidr);
+    slash = strchr(buf, '/');
+    if (!slash || slash == buf || strchr(slash + 1, '/')) return -EINVAL;
+    *slash++ = '\0';
+    if (!isdigit((unsigned char)*slash)) return -EINVAL;
+    errno = 0;
+    prefix = strtoul(slash, &end, 10);
+    if (errno || end == slash || *end || prefix > 32) return -EINVAL;
+    if (inet_pton(AF_INET, buf, &addr) != 1) return -EINVAL;
+    mask = prefix == 0 ? 0U : htonl(UINT32_MAX << (32 - prefix));
+    out->mask = mask;
+    out->addr = addr.s_addr & mask;
+    return 0;
+}
+
+static char *trim(char *s)
+{
+    char *end;
+    while (isspace((unsigned char)*s)) s++;
+    end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) *--end = '\0';
+    return s;
+}
+
+// Validate each entry while compacting the list in place.
+static int normalize_cidrs(char *list)
+{
+    unsigned int count = 0;
+    char *dst = list;
+    char *token;
+    while ((token = strsep(&list, ",")) != NULL) {
+        struct network_cidr block;
+        token = trim(token);
+        if (++count > MAX_NETWORK_CIDRS || parse_cidr(token, &block))
+            return -EINVAL;
+        if (count > 1)
+            *dst++ = ',';
+        size_t len = strlen(token);
+        memmove(dst, token, len);
+        dst += len;
+    }
+    *dst = '\0';
+    return 0;
+}
 
 static int parse_bool_value(const char *value, bool *result)
 {
@@ -109,8 +165,8 @@ static void set_defaults(struct linmon_config *config)
 //
 // 1. FILE PERMISSION VALIDATION:
 //    - ABORT if world-writable (ANY user could modify config)
-//    - WARN if not root-owned (untrusted user owns config)
-//    - WARN if group-writable (group members could modify)
+//    - ABORT if not root-owned (untrusted user owns config)
+//    - ABORT if group-writable (group members could modify)
 //    Rationale: Config controls security monitoring - compromised config = blind daemon
 //
 // 2. PATH TRAVERSAL PREVENTION:
@@ -123,27 +179,21 @@ static void set_defaults(struct linmon_config *config)
 //    - Size limits validated (min/max ranges enforced)
 //    - Integer overflow protection on multipliers (K/M/G suffixes)
 //
-// 4. GRACEFUL DEGRADATION:
-//    - Invalid values logged to stderr but don't crash daemon
-//    - Missing config file → use safe defaults
-//    - Unknown keys silently ignored (forward compatibility)
-//
 // PARSING FORMAT:
 // Simple key-value pairs: "key = value"
 // - Lines starting with # are comments
-// - Whitespace around = is required
+// - Whitespace around = is optional
 // - No quotes needed for strings
 // - Boolean values: "true" or "false" (case-sensitive)
 // - Numeric values: integers, optional K/M/G suffix for sizes
 //
 // Returns: 0 on success, -errno on error
-//          -ENOENT if file not found (not an error, use defaults)
+//          -ENOENT if file not found
 //          -EPERM if file has insecure permissions
 int load_config(struct linmon_config *config, const char *config_file)
 {
     FILE *fp;
-    char line[256];
-    char key[64], value[192];
+    char line[512];  // Room for 16 full IPv4 CIDRs and separators.
     struct stat st;
     unsigned int line_number = 0;
     int parse_error = 0;
@@ -163,10 +213,6 @@ int load_config(struct linmon_config *config, const char *config_file)
 
     fp = safe_fopen_readonly(config_file, &st);
     if (!fp) {
-        // Config file not found is not an error - use defaults
-        // This allows daemon to run with compiled-in defaults if no config exists
-        if (errno == ENOENT)
-            return -ENOENT;
         return -errno;
     }
 
@@ -207,27 +253,36 @@ int load_config(struct linmon_config *config, const char *config_file)
     }
 
     // Parse config file line by line
-    // Format: "key = value" (whitespace around = is required)
+    // Format: key = value, with optional surrounding whitespace.
     while (fgets(line, sizeof(line), fp)) {
         line_number++;
-        // Skip comments and empty lines
-        if (line[0] == '#' || line[0] == '\n')
+        // Reject overlong lines instead of silently parsing a truncated prefix.
+        if (!strchr(line, '\n') && !feof(fp)) {
+            fprintf(stderr, "Configuration line %u is too long\n", line_number);
+            parse_error = -EINVAL;
+            goto out;
+        }
+        char *whole = trim(line);
+        if (*whole == '#' || *whole == '\0')
             continue;
-
-        // Parse key-value pair
-        // Limits: key max 63 chars, value max 191 chars (total 256 with "key = value\n")
-        int fields = sscanf(line, "%63s = %191s", key, value);
-        if (fields == 1 && strchr(line, '=') != NULL) {
-            const char *after_equals = strchr(line, '=') + 1;
-            while (*after_equals == ' ' || *after_equals == '\t')
-                after_equals++;
-            if (*after_equals == '\n' || *after_equals == '\r' || *after_equals == '\0') {
-                value[0] = '\0';
-                fields = 2;
+        char *equals = strchr(whole, '=');
+        if (!equals) {
+            fprintf(stderr, "Malformed configuration line %u\n", line_number);
+            parse_error = -EINVAL;
+            goto out;
+        }
+        *equals++ = '\0';
+        char *key = trim(whole), *value = trim(equals);
+        for (char *c = value; *c; c++) {
+            if (*c == '#' && (c == value || isspace((unsigned char)c[-1]))) {
+                *c = '\0';
+                value = trim(value);
+                break;
             }
         }
-        if (fields != 2) {
-            fprintf(stderr, "Malformed configuration line %u\n", line_number);
+        if (!*key || strlen(key) > 63 ||
+            (strcmp(key, "ignore_networks") != 0 && strlen(value) > 191)) {
+            fprintf(stderr, "Invalid key or overlong value on line %u\n", line_number);
             parse_error = -EINVAL;
             goto out;
         }
@@ -271,30 +326,29 @@ int load_config(struct linmon_config *config, const char *config_file)
         } else if (strcmp(key, "log_rotate") == 0) {
             PARSE_BOOL_FIELD(log_rotate);
         } else if (strcmp(key, "log_rotate_size") == 0) {
-            // Parse size with optional suffix (K, M, G)
-            char *endptr;
-            unsigned long val = strtoul(value, &endptr, 10);
-            if (*endptr == 'K' || *endptr == 'k') {
-                val *= 1024;
-            } else if (*endptr == 'M' || *endptr == 'm') {
-                val *= 1024 * 1024;
-            } else if (*endptr == 'G' || *endptr == 'g') {
-                val *= 1024 * 1024 * 1024;
-            } else if (*endptr != '\0') {
-                fprintf(stderr, "Invalid log_rotate_size value: %s\n", value);
+            char *end;
+            errno = 0;
+            unsigned long val = strtoul(value, &end, 10);
+            unsigned long scale = 1;
+            switch (tolower((unsigned char)*end)) {
+            case 'k': scale = 1024UL; break;
+            case 'm': scale = 1024UL * 1024; break;
+            case 'g': scale = 1024UL * 1024 * 1024; break;
+            case '\0': break;
+            default: scale = 0; break;
+            }
+            if (errno || !isdigit((unsigned char)value[0]) || !scale ||
+                (*end && end[1]) || val > ULONG_MAX / scale || val * scale < 1024 * 1024) {
+                fprintf(stderr, "Invalid log_rotate_size on line %u (minimum 1M): %s\n",
+                        line_number, value);
                 parse_error = -EINVAL;
                 goto out;
             }
-            if (val < 1024 * 1024) {
-                fprintf(stderr, "log_rotate_size too small (min 1M): %s\n", value);
-                parse_error = -EINVAL;
-                goto out;
-            }
-            config->log_rotate_size = val;
+            config->log_rotate_size = val * scale;
         } else if (strcmp(key, "log_rotate_count") == 0) {
             char *endptr;
             long val = strtol(value, &endptr, 10);
-            if (*endptr != '\0' || val < 1 || val > 100) {
+            if (endptr == value || *endptr != '\0' || val < 1 || val > 100) {
                 fprintf(stderr, "Invalid log_rotate_count (1-100): %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -326,7 +380,7 @@ int load_config(struct linmon_config *config, const char *config_file)
         } else if (strcmp(key, "verbosity") == 0) {
             char *endptr;
             long val = strtol(value, &endptr, 10);
-            if (*endptr != '\0' || val < 0 || val > 2) {
+            if (endptr == value || *endptr != '\0' || val < 0 || val > 2) {
                 fprintf(stderr, "Invalid verbosity value: %s (must be 0-2)\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -347,7 +401,7 @@ int load_config(struct linmon_config *config, const char *config_file)
             // If attacker sets min_uid > max_uid via overflow, eBPF filtering breaks
             char *endptr;
             unsigned long val = strtoul(value, &endptr, 10);
-            if (*endptr != '\0' || val > UINT_MAX) {
+            if (endptr == value || *endptr != '\0' || val > UINT_MAX) {
                 fprintf(stderr, "Invalid min_uid value: %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -358,7 +412,7 @@ int load_config(struct linmon_config *config, const char *config_file)
             // See min_uid comment for detailed security rationale
             char *endptr;
             unsigned long val = strtoul(value, &endptr, 10);
-            if (*endptr != '\0' || val > UINT_MAX) {
+            if (endptr == value || *endptr != '\0' || val > UINT_MAX) {
                 fprintf(stderr, "Invalid max_uid value: %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -401,7 +455,7 @@ int load_config(struct linmon_config *config, const char *config_file)
         } else if (strcmp(key, "pkg_cache_size") == 0) {
             char *endptr;
             long val = strtol(value, &endptr, 10);
-            if (*endptr != '\0' || val < 100 || val > 1000000) {
+            if (endptr == value || *endptr != '\0' || val < 100 || val > 1000000) {
                 fprintf(stderr, "Invalid pkg_cache_size (100-1000000): %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -428,7 +482,7 @@ int load_config(struct linmon_config *config, const char *config_file)
         } else if (strcmp(key, "hash_cache_size") == 0) {
             char *endptr;
             long val = strtol(value, &endptr, 10);
-            if (*endptr != '\0' || val < 100 || val > 1000000) {
+            if (endptr == value || *endptr != '\0' || val < 100 || val > 1000000) {
                 fprintf(stderr, "Invalid hash_cache_size (100-1000000): %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -437,7 +491,7 @@ int load_config(struct linmon_config *config, const char *config_file)
         } else if (strcmp(key, "cache_save_interval") == 0) {
             char *endptr;
             long val = strtol(value, &endptr, 10);
-            if (*endptr != '\0' || val < 0 || val > 60) {
+            if (endptr == value || *endptr != '\0' || val < 0 || val > 60) {
                 fprintf(stderr, "Invalid cache_save_interval (0-60 minutes): %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -446,7 +500,7 @@ int load_config(struct linmon_config *config, const char *config_file)
         } else if (strcmp(key, "checkpoint_interval") == 0) {
             char *endptr;
             long val = strtol(value, &endptr, 10);
-            if (*endptr != '\0' || val < 0 || val > 1440) {  // 0 to 1440 minutes (24 hours)
+            if (endptr == value || *endptr != '\0' || val < 0 || val > 1440) {  // 0 to 1440 minutes (24 hours)
                 fprintf(stderr, "Invalid checkpoint_interval (0-1440 minutes): %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -457,7 +511,7 @@ int load_config(struct linmon_config *config, const char *config_file)
         } else if (strcmp(key, "auth_integrity_interval") == 0) {
             char *endptr;
             long val = strtol(value, &endptr, 10);
-            if (*endptr != '\0' || val < 0 || val > 1440) {  // 0 to 1440 minutes (24 hours)
+            if (endptr == value || *endptr != '\0' || val < 0 || val > 1440) {  // 0 to 1440 minutes (24 hours)
                 fprintf(stderr, "Invalid auth_integrity_interval (0-1440 minutes): %s\n", value);
                 parse_error = -EINVAL;
                 goto out;
@@ -482,13 +536,17 @@ int load_config(struct linmon_config *config, const char *config_file)
                 }
             }
         } else if (strcmp(key, "ignore_networks") == 0) {
-            if (strlen(value) > 0) {
-                config->ignore_networks = strdup(value);
-                if (!config->ignore_networks) {
-                    fprintf(stderr, "Error: Failed to allocate memory for ignore_networks\n");
-                    fclose(fp);
-                    return -ENOMEM;
-                }
+            if (*value && normalize_cidrs(value)) {
+                fprintf(stderr, "Invalid IPv4 CIDR list on line %u (maximum %d)\n",
+                        line_number, MAX_NETWORK_CIDRS);
+                parse_error = -EINVAL;
+                goto out;
+            }
+            free(config->ignore_networks);
+            config->ignore_networks = *value ? strdup(value) : NULL;
+            if (*value && !config->ignore_networks) {
+                parse_error = -ENOMEM;
+                goto out;
             }
         } else if (strcmp(key, "ignore_file_paths") == 0) {
             if (strlen(value) > 0) {
@@ -536,6 +594,8 @@ int load_config(struct linmon_config *config, const char *config_file)
         }
     }
 
+    if (ferror(fp))
+        parse_error = -EIO;
 out:
     fclose(fp);
     if (parse_error != 0)

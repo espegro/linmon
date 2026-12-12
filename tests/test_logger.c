@@ -257,7 +257,7 @@ static void test_escape_exact_buffer_boundary(void)
     ASSERT_EQ(buf3[sizeof(buf3) - 1], '\0');
 }
 
-// Test high-bit characters (0x80-0xFF) - should pass through
+// Valid UTF-8 is preserved; isolated high-bit bytes are replaced.
 static void test_escape_high_bit_chars(void)
 {
     TEST_CASE("JSON escaping: high-bit characters");
@@ -265,19 +265,17 @@ static void test_escape_high_bit_chars(void)
     char dst[256];
     unsigned char input[256];
 
-    // Test 0x80
+    // Isolated continuation byte is invalid UTF-8.
     input[0] = 0x80;
     input[1] = '\0';
     json_escape((char *)input, dst, sizeof(dst));
-    ASSERT_EQ((unsigned char)dst[0], 0x80);
-    ASSERT_EQ(dst[1], '\0');
+    ASSERT_STREQ(dst, "\\ufffd");
 
-    // Test 0xFF
+    // 0xFF cannot begin a UTF-8 sequence.
     input[0] = 0xFF;
     input[1] = '\0';
     json_escape((char *)input, dst, sizeof(dst));
-    ASSERT_EQ((unsigned char)dst[0], 0xFF);
-    ASSERT_EQ(dst[1], '\0');
+    ASSERT_STREQ(dst, "\\ufffd");
 
     // Test mixed high-bit (UTF-8 like sequence)
     input[0] = 0xC3;
@@ -287,6 +285,30 @@ static void test_escape_high_bit_chars(void)
     ASSERT_EQ((unsigned char)dst[0], 0xC3);
     ASSERT_EQ((unsigned char)dst[1], 0xA9);
     ASSERT_EQ(dst[2], '\0');
+}
+
+static void test_escape_tiny_buffers_and_invalid_utf8(void)
+{
+    TEST_CASE("JSON escaping: tiny buffers and invalid UTF-8");
+    char one[1] = {'x'};
+    json_escape("a", one, sizeof(one));
+    ASSERT_EQ(one[0], '\0');
+
+    char two[2];
+    json_escape("a", two, sizeof(two));
+    ASSERT_STREQ(two, "a");
+    char three[3];
+    json_escape("\"", three, sizeof(three));
+    ASSERT_STREQ(three, "\\\"");
+
+    char invalid[] = {'x', (char)0xff, 'y', '\0'};
+    char dst[32];
+    json_escape(invalid, dst, sizeof(dst));
+    ASSERT_STREQ(dst, "x\\ufffdy");
+
+    char overlong[] = {(char)0xc0, (char)0xaf, '\0'};
+    json_escape(overlong, dst, sizeof(dst));
+    ASSERT_STREQ(dst, "\\ufffd\\ufffd");
 }
 
 int main(void)
@@ -306,6 +328,7 @@ int main(void)
     test_escape_double_escape();
     test_escape_exact_buffer_boundary();
     test_escape_high_bit_chars();
+    test_escape_tiny_buffers_and_invalid_utf8();
 
     print_test_summary();
 

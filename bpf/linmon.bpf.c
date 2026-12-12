@@ -168,7 +168,7 @@ struct {
 // Network CIDR filtering map - stores up to 16 CIDR blocks to ignore
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 16);  // Reduced from 32 for RHEL 9 BPF verifier compatibility
+    __uint(max_entries, MAX_NETWORK_CIDRS);  // Reduced from 32 for RHEL 9 BPF verifier compatibility
     __type(key, __u32);       // Index (0-15)
     __type(value, struct network_cidr);
 } ignore_networks_map SEC(".maps");
@@ -264,7 +264,7 @@ static __always_inline bool should_rate_limit_security(__u32 uid)
 }
 
 // Helper to check if UID should be monitored
-static __always_inline bool should_monitor_uid(__u32 uid)
+static __always_inline bool should_monitor_event(__u32 uid, __u8 flags)
 {
     __u32 key = 0;
     struct bpf_config *cfg;
@@ -272,6 +272,9 @@ static __always_inline bool should_monitor_uid(__u32 uid)
     cfg = bpf_map_lookup_elem(&config_map, &key);
     if (!cfg)
         return true;  // If no config, monitor everything
+
+    if (flags && !(cfg->enabled & flags))
+        return false;
 
     // Check min_uid
     if (uid < cfg->min_uid)
@@ -282,6 +285,11 @@ static __always_inline bool should_monitor_uid(__u32 uid)
         return false;
 
     return true;
+}
+
+static __always_inline bool should_monitor_uid(__u32 uid)
+{
+    return should_monitor_event(uid, 0);
 }
 
 // Helper to check if process should be monitored based on TTY requirement
@@ -344,7 +352,7 @@ static __always_inline bool should_ignore_network(__u32 addr)
     // Reduced from 32 to 16 max CIDR blocks for code size
     #define CHECK_CIDR(idx) \
         cidr = bpf_map_lookup_elem(&ignore_networks_map, &(int){idx}); \
-        if (cidr && ((addr & cidr->mask) == cidr->addr)) return true;
+        if (cidr && cidr_matches(cidr, addr)) return true;
 
     CHECK_CIDR(0);  CHECK_CIDR(1);  CHECK_CIDR(2);  CHECK_CIDR(3);
     CHECK_CIDR(4);  CHECK_CIDR(5);  CHECK_CIDR(6);  CHECK_CIDR(7);
@@ -577,7 +585,7 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
     uid = bpf_get_current_uid_gid();
 
     // Check if UID should be monitored
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_EXEC))
         return 0;
 
     // Rate limiting to prevent event flooding
@@ -649,7 +657,7 @@ int handle_exit(struct trace_event_raw_sched_process_template *ctx)
     uid = bpf_get_current_uid_gid();
 
     // Check if UID should be monitored
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_EXIT))
         return 0;
 
     // Rate limiting to prevent event flooding
@@ -759,15 +767,13 @@ static __always_inline int handle_openat_common(const char *filename, int flags)
     struct task_struct *task;
 
     // Check UID filtering
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_FILES))
         return 0;
 
-    // Rate limiting
-    if (should_rate_limit(uid))
-        return 0;
-
-    // Only log if opening for write or create
+    // Read-only opens must not consume the shared UID quota.
     if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
+        return 0;
+    if (should_rate_limit(uid))
         return 0;
 
     event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
@@ -864,7 +870,7 @@ int handle_creat_kp(struct pt_regs *ctx)
 static __always_inline int remember_file_write(__u32 fd, __u64 count)
 {
     __u32 uid = bpf_get_current_uid_gid();
-    if (!should_monitor_uid(uid) || should_rate_limit(uid))
+    if (!should_monitor_event(uid, MON_FILES) || should_rate_limit(uid))
         return 0;
     struct pending_file_value pending = {};
     struct file_event *event = &pending.event;
@@ -922,10 +928,7 @@ static __always_inline int handle_unlinkat_common(const char *filename)
     char comm[TASK_COMM_LEN];
     struct task_struct *task;
 
-    if (!should_monitor_uid(uid))
-        return 0;
-
-    if (should_rate_limit(uid))
+    if (!should_monitor_event(uid, MON_FILES | MON_LOG_TAMPER))
         return 0;
 
     // Read path to check if it's a log file
@@ -933,11 +936,14 @@ static __always_inline int handle_unlinkat_common(const char *filename)
         return 0;
 
     // Check for log file deletion (T1070.001 - Log Clearing)
-    if (is_log_file(path)) {
+    if (is_log_file(path) && should_monitor_event(uid, MON_LOG_TAMPER)) {
         // Check if this is a whitelisted log manager
         bpf_get_current_comm(&comm, sizeof(comm));
         if (is_legit_log_manager(comm))
             goto regular_file_delete;  // Log as normal file delete, not security event
+
+        if (should_rate_limit_security(uid))
+            return 0;
 
         // Suspicious log file deletion - log as security event
         struct security_event *sec_event = bpf_ringbuf_reserve(&events, sizeof(*sec_event), 0);
@@ -966,7 +972,8 @@ static __always_inline int handle_unlinkat_common(const char *filename)
     }
 
 regular_file_delete:
-    ;  // Empty statement required after label (C99/C11)
+    if (!should_monitor_event(uid, MON_FILES) || should_rate_limit(uid))
+        return 0;
     // Regular file deletion (not a log file, or whitelisted log manager)
     struct file_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
     if (!event)
@@ -1031,7 +1038,7 @@ int BPF_KPROBE(tcp_connect_enter, struct sock *sk)
     struct task_struct *task;
     __u16 family, dport;
 
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_TCP))
         return 0;
 
     // Rate limiting to prevent event flooding
@@ -1118,7 +1125,7 @@ int BPF_KPROBE(tcp_v4_connect_enter, struct sock *sk)
     struct task_struct *task;
     __u16 family, dport;
 
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_TCP))
         return 0;
 
     // Rate limiting to prevent event flooding
@@ -1207,7 +1214,7 @@ int BPF_KRETPROBE(inet_accept_exit, struct sock *sk)
     if (!sk)
         return 0;
 
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_TCP))
         return 0;
 
     // Rate limiting to prevent event flooding
@@ -1298,7 +1305,7 @@ int BPF_KPROBE(udp_sendmsg_enter, struct sock *sk, struct msghdr *msg, size_t le
     __u16 family, dport;
     struct sockaddr_in *sin;
 
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_UDP))
         return 0;
 
     // Rate limiting to prevent event flooding
@@ -1410,7 +1417,7 @@ int BPF_KPROBE(udpv6_sendmsg_enter, struct sock *sk, struct msghdr *msg, size_t 
     struct task_struct *task;
     __u16 family, dport;
 
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_UDP))
         return 0;
 
     // Rate limiting
@@ -1472,7 +1479,7 @@ static __always_inline int remember_udp_receive(struct sock *sk,
                                                 struct msghdr *msg)
 {
     __u32 uid = bpf_get_current_uid_gid();
-    if (!should_monitor_uid(uid) || should_rate_limit(uid))
+    if (!should_monitor_event(uid, MON_UDP) || should_rate_limit(uid))
         return 0;
     __u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
     if (family != AF_INET && family != AF_INET6)
@@ -1618,7 +1625,7 @@ int BPF_KPROBE(vsock_connect_enter, struct socket *sock, struct sockaddr *addr, 
     struct sock *sk;
     __u16 family;
 
-    if (!should_monitor_uid(uid))
+    if (!should_monitor_event(uid, MON_VSOCK))
         return 0;
 
     // Rate limiting

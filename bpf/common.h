@@ -47,10 +47,21 @@
 #define PROC_MNT_INIT_INO  4026531840  // Initial mount namespace
 #define PROC_NET_INIT_INO  4026531841  // Initial network namespace
 
+enum monitor_flag {
+    MON_EXEC = 1U << 0,
+    MON_EXIT = 1U << 1,
+    MON_FILES = 1U << 2,
+    MON_TCP = 1U << 3,
+    MON_UDP = 1U << 4,
+    MON_VSOCK = 1U << 5,
+    MON_LOG_TAMPER = 1U << 6,
+};
+
 // BPF config shared between kernel and userspace
 struct bpf_config {
     __u32 min_uid;
     __u32 max_uid;
+    __u8 enabled;  // Bitmask of enum monitor_flag
     __u8 capture_cmdline;
     __u8 require_tty;
     __u8 ignore_threads;  // Only log main processes (pid == tgid)
@@ -63,11 +74,17 @@ enum telemetry_counter {
     TELEMETRY_COUNTER_COUNT = 3,
 };
 
-// Network CIDR block for filtering
+#define MAX_NETWORK_CIDRS 16
+// Both fields use network byte order, matching IPv4 socket addresses.
 struct network_cidr {
     __u32 addr;        // Network address (IPv4 only for now)
     __u32 mask;        // Network mask
 };
+
+static inline int cidr_matches(const struct network_cidr *block, __u32 addr)
+{
+    return (addr & block->mask) == block->addr;
+}
 
 // Event types
 enum event_type {

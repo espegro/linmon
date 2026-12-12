@@ -203,7 +203,7 @@ sudo ./install.sh
    - `/usr/local/sbin/linmond` - Binary (mode: `0755`)
    - `/etc/linmon/linmon.conf` - Config (mode: `0640`, owner/group: `root:linmon`, only if doesn't exist)
    - `/etc/systemd/system/linmond.service` - Systemd unit
-   - `/etc/logrotate.d/linmond` - Logrotate config
+   - Selects built-in rotation by default and installs an external rule when `log_rotate = false`
 
 4. **Security verification**:
    - Checks config file permissions (must be `0640`)
@@ -224,7 +224,7 @@ sudo make install
 **What `make install` does**:
 - Same as `install.sh` but without interactive prompts
 - Creates all directories with proper permissions
-- Installs binary, config, systemd service, logrotate
+- Installs binary, config, and systemd service; built-in rotation is enabled by default
 - Uses the dedicated `linmon` system user and group
 - Runs `systemctl daemon-reload`
 
@@ -272,12 +272,15 @@ sudo cp linmond.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
-#### 5. Install Logrotate Config (Optional)
-```bash
-sudo sed 's/nobody nogroup/linmon linmon/' linmond.logrotate > /etc/logrotate.d/linmond
+#### 5. Log Rotation
 
-sudo chmod 0644 /etc/logrotate.d/linmond
-```
+Linmond rotates its own log files by default. Set `log_rotate`, `log_rotate_size`,
+and `log_rotate_count` in `/etc/linmon/linmon.conf` to control it. The installer
+reads `log_rotate` from the active configuration. When enabled, the installer removes an exact
+match of its old or current managed external rule. When disabled, it installs
+`linmond.logrotate` if no rule exists. In either mode, customized
+`/etc/logrotate.d/linmond` files are preserved. Use external rotation only with
+`log_rotate = false` so both mechanisms do not act on the same files.
 
 #### 6. SELinux Configuration (RHEL/Rocky only)
 
@@ -401,25 +404,16 @@ sudo tail -f /var/log/linmon/events.json | jq
 sudo journalctl -u linmond -n 50 --no-pager
 ```
 
-### 4. Test Log Rotation (if enabled)
+### 4. Test Log Rotation
 
-If using built-in rotation (`log_rotate = true`):
+With built-in rotation (`log_rotate = true`, the default):
 ```bash
 # Monitor rotation (happens when file reaches log_rotate_size)
 ls -lh /var/log/linmon/
 ```
 
-If using external logrotate:
-```bash
-# Test logrotate config
-sudo logrotate -d /etc/logrotate.d/linmond
-
-# Force rotation
-sudo logrotate -f /etc/logrotate.d/linmond
-
-# Verify linmond reopened log
-sudo journalctl -u linmond | grep "reopened"
-```
+If you have a customized external rule, disable it before enabling built-in
+rotation so the same files are not rotated twice.
 
 ### 5. Reload Configuration
 
@@ -447,7 +441,7 @@ sudo make uninstall
 - Stops and disables systemd service
 - Removes binary (`/usr/local/sbin/linmond`)
 - Removes systemd service file
-- Removes logrotate config
+- Removes `/etc/logrotate.d/linmond`
 - Runs `systemctl daemon-reload`
 
 **Note**: Does NOT remove logs, cache, or config. Remove manually if needed:

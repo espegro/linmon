@@ -9,6 +9,8 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
+source ./log-rotation-install.sh
+
 # Check if running as root
 if [ "$EUID" -ne 0 ]; then
     echo -e "${RED}Error: This script must be run as root${NC}"
@@ -169,16 +171,11 @@ else
     echo -e "${YELLOW}⚠${NC} linmond.service not found, skipping systemd installation"
 fi
 
-# 7. Install logrotate config
-echo -e "${YELLOW}[7/8]${NC} Installing logrotate configuration..."
-if [ -f linmond.logrotate ]; then
-    # Use linmon user instead of nobody
-    sed "s/nobody nogroup/linmon linmon/" linmond.logrotate > /etc/logrotate.d/linmond
-    chmod 0644 /etc/logrotate.d/linmond
-    echo -e "${GREEN}✓${NC} Installed logrotate config to /etc/logrotate.d/linmond"
-else
-    echo -e "${YELLOW}⚠${NC} linmond.logrotate not found, skipping logrotate installation"
-fi
+# 7. Respect the configured rotation mode. The CLI reads the validated
+# configuration and prints exactly "internal" or "external".
+echo -e "${YELLOW}[7/8]${NC} Configuring log rotation..."
+rotation_mode=$(build/linmond --print-log-rotation -c /etc/linmon/linmon.conf)
+linmon_configure_log_rotation "$rotation_mode" /etc/logrotate.d/linmond linmond.logrotate
 
 # 8. Verify security
 echo -e "${YELLOW}[8/8]${NC} Verifying security configuration..."
@@ -241,25 +238,12 @@ if systemctl list-unit-files | grep -q linmond.service && [ "$DAEMON_WAS_RUNNING
     fi
 fi
 
-# Verify logrotate (no step number, part of final checks)
-echo -e "\n${YELLOW}Verifying logrotate configuration...${NC}"
-if [ -f /etc/logrotate.d/linmond ]; then
-    # Test logrotate config syntax
-    if logrotate -d /etc/logrotate.d/linmond >/dev/null 2>&1; then
-        echo -e "${GREEN}✓${NC} Logrotate config is valid"
-    else
-        echo -e "${YELLOW}⚠${NC} Logrotate config may have syntax errors"
-    fi
-else
-    echo -e "${YELLOW}⚠${NC} Logrotate config not found"
-fi
-
 echo -e "\n${GREEN}=== Installation Complete ===${NC}"
 echo -e "Binary:    /usr/local/sbin/linmond"
 echo -e "Config:    /etc/linmon/linmon.conf"
 echo -e "Logs:      /var/log/linmon/events.json (owner: linmon:linmon)"
 echo -e "Cache:     /var/cache/linmon (owner: linmon:linmon)"
-echo -e "Logrotate: /etc/logrotate.d/linmond"
+echo -e "Log rotation: $rotation_mode"
 echo -e "Service:   systemctl status linmond"
 echo -e "\n${GREEN}Security features enabled:${NC}"
 echo -e "  ✓ Dedicated system user (linmon)"

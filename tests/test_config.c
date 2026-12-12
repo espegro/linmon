@@ -7,8 +7,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <arpa/inet.h>
 #include "test_framework.h"
 #include "../src/config.h"
+#include "../bpf/common.h"
 
 // Helper to create temporary config file
 static int create_temp_config(const char *content, char *path_out, size_t path_size)
@@ -280,6 +282,67 @@ static void test_config_string_lists(void)
     free_config(&config);
 }
 
+static void test_cidr_validation_and_normalization(void)
+{
+    TEST_CASE("Config: CIDR parsing and list validation");
+    struct network_cidr n;
+    ASSERT_EQ(parse_cidr("192.0.2.129/24", &n), 0);
+    ASSERT_EQ(n.addr, inet_addr("192.0.2.0"));
+    ASSERT_EQ(n.mask, inet_addr("255.255.255.0"));
+    ASSERT_EQ(parse_cidr("192.0.2.1/33", &n), -EINVAL);
+    ASSERT_EQ(parse_cidr("192.0.2.1/-1", &n), -EINVAL);
+    ASSERT_EQ(parse_cidr("999.0.0.1/8", &n), -EINVAL);
+
+    struct linmon_config config;
+    char path[256];
+    ASSERT_EQ(create_temp_config("ignore_networks = 10.1.2.3/8, 192.168.1.0/24  \n", path, sizeof(path)), 0);
+    ASSERT_EQ(load_config(&config, path), 0);
+    ASSERT_STREQ(config.ignore_networks, "10.1.2.3/8,192.168.1.0/24");
+    unlink(path);
+    free_config(&config);
+
+    char list[512] = "ignore_networks = 203.0.113.200/32";
+    for (int i = 1; i < MAX_NETWORK_CIDRS; i++)
+        strcat(list, ", 203.0.113.200/32");
+    ASSERT_EQ(create_temp_config(list, path, sizeof(path)), 0);
+    ASSERT_EQ(load_config(&config, path), 0);
+    unlink(path);
+    free_config(&config);
+    strcat(list, ", 192.0.2.1/32");
+    ASSERT_EQ(create_temp_config(list, path, sizeof(path)), 0);
+    ASSERT_EQ(load_config(&config, path), -EINVAL);
+    unlink(path);
+    free_config(&config);
+
+    ASSERT_EQ(create_temp_config("ignore_networks = 10.0.0.0/8,invalid/33\n", path, sizeof(path)), 0);
+    ASSERT_EQ(load_config(&config, path), -EINVAL);
+    unlink(path);
+    free_config(&config);
+}
+
+static void test_config_rejects_truncation_and_bad_sizes(void)
+{
+    TEST_CASE("Config: reject truncated lines and invalid rotation sizes");
+    struct linmon_config config;
+    char path[512];
+    const char *bad[] = {"-1", "-1M", "18446744073709551615G", "2MB", "2Mjunk", "abcM"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char content[128];
+        snprintf(content, sizeof(content), "log_rotate_size = %s\n", bad[i]);
+        ASSERT_EQ(create_temp_config(content, path, sizeof(path)), 0);
+        ASSERT_EQ(load_config(&config, path), -EINVAL);
+        unlink(path);
+        free_config(&config);
+    }
+    char longline[600];
+    memset(longline, 'x', sizeof(longline));
+    longline[sizeof(longline) - 1] = '\0';
+    ASSERT_EQ(create_temp_config(longline, path, sizeof(path)), 0);
+    ASSERT_EQ(load_config(&config, path), -EINVAL);
+    unlink(path);
+    free_config(&config);
+}
+
 static void test_config_empty_lists(void)
 {
     TEST_CASE("Config: empty string lists remain supported");
@@ -546,6 +609,8 @@ int main(void)
     test_config_comments_and_empty_lines();
     test_config_invalid_values();
     test_config_string_lists();
+    test_cidr_validation_and_normalization();
+    test_config_rejects_truncation_and_bad_sizes();
     test_config_empty_lists();
     test_config_malformed_lines();
     test_config_invalid_boolean_rejected();

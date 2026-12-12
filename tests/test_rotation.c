@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include "test_framework.h"
 #include "logger.h"
 
@@ -43,6 +45,25 @@ static int check_lines(const char *path)
     return count;
 }
 
+static bool event_has_fields(const char *path, const char *pid_field,
+                             const char *expected, const char *forbidden)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    char *line = NULL;
+    size_t capacity = 0;
+    bool found = false;
+    while (getline(&line, &capacity, fp) > 0) {
+        if (strstr(line, pid_field)) {
+            found = strstr(line, expected) != NULL && strstr(line, forbidden) == NULL;
+            break;
+        }
+    }
+    free(line);
+    fclose(fp);
+    return found;
+}
+
 int main(void)
 {
     TEST_SUITE("Production logger rotation");
@@ -70,6 +91,22 @@ int main(void)
     ASSERT_TRUE(access(rotated, F_OK) == 0);
     ASSERT_TRUE(check_lines(rotated) > 0);
     ASSERT_TRUE(check_lines(path) > 0);
+
+    // Exit records contain exactly one decoded outcome: exit_code or signal.
+    struct process_event exit_event = {
+        .type = EVENT_PROCESS_EXIT, .pid = 8101, .exit_code = (2 << 8)
+    };
+    strcpy(exit_event.comm, "exit-test");
+    ASSERT_EQ(logger_log_process_event(&exit_event), 0);
+    ASSERT_TRUE(event_has_fields(path, "\"pid\":8101", "\"exit_code\":2",
+                                 "\"signal\":"));
+
+    exit_event.pid = 8102;
+    exit_event.exit_code = SIGTERM;
+    ASSERT_EQ(logger_log_process_event(&exit_event), 0);
+    ASSERT_TRUE(event_has_fields(path, "\"pid\":8102", "\"signal\":15",
+                                 "\"exit_code\":"));
+
     FILE *full = fopen("/dev/full", "w");
     ASSERT_TRUE(full != NULL);
     if (full) {

@@ -96,7 +96,6 @@ tar -xzf linmond-ubuntu-24.04-amd64.tar.gz
 cd linmond-ubuntu-24.04-amd64
 sudo cp linmond /usr/local/sbin/
 sudo cp linmond.service /etc/systemd/system/
-sudo cp linmond.logrotate /etc/logrotate.d/linmond
 sudo mkdir -p /etc/linmon /var/log/linmon
 sudo cp linmon.conf.example /etc/linmon/linmon.conf
 
@@ -222,6 +221,8 @@ sudo vi /etc/linmon/linmon.conf
 Key configuration options:
 - `min_uid=1000` - Only log users with UID >= 1000 (ignore system users)
 - `max_uid=0` - Maximum UID to log (0 = no limit)
+- `monitor_process_exit=true` - With process monitoring enabled, normal exits report `exit_code` and signal deaths report `signal`.
+- `ignore_networks=` - Up to 16 comma-separated IPv4 CIDRs. Spaces around commas are optional.
 - `monitor_vsock=false` - Monitor vsock (VM/container communication) - disabled by default
 - `capture_cmdline=true` - Capture full command-line arguments
 - `redact_sensitive=true` - Redact passwords/tokens from command lines
@@ -477,7 +478,7 @@ jq 'select(.sid == 1000)' /var/log/linmon/events.json
 - Rotates when file reaches 100MB (configurable via `log_rotate_size`)
 - Keeps 10 rotated files (configurable via `log_rotate_count`)
 - Pattern: `events.json` → `events.json.1` → `events.json.2` → ...
-- Disable with `log_rotate = false` to use external logrotate instead
+- For external rotation, set `log_rotate = false` and install `linmond.logrotate` in `/etc/logrotate.d/linmond`. The source installer selects the configured mode at installation time.
 - When disabled, LinMon still handles SIGHUP for log file reopening
 
 ## Monitoring & Analysis

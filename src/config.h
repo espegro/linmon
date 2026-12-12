@@ -8,6 +8,9 @@
 #include <stdbool.h>
 #include <limits.h>
 
+struct network_cidr;
+int parse_cidr(const char *cidr, struct network_cidr *out);
+
 // UID filtering sentinels
 #define UID_NO_LIMIT UINT_MAX  // Explicit sentinel for "no upper limit" (instead of magic 0)
 

@@ -1,3 +1,5 @@
+# External logrotate configuration for installations using log_rotate=false.
+# Do not enable this rule while Linmond's built-in rotation is enabled.
 /var/log/linmon/*.json {
     # Rotate daily or when file reaches 100MB
     daily
@@ -17,7 +19,7 @@
     notifempty
 
     # Create new log file with correct permissions
-    create 0640 nobody nogroup
+    create 0640 linmon linmon
 
     # Use date as suffix instead of numbers
     dateext

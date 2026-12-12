@@ -32,7 +32,7 @@
 #include "authcheck.h"
 #include "linmon.skel.h"
 #include "../bpf/common.h"
-#include <arpa/inet.h>
+#include "monitor_config.h"
 #include <linux/securebits.h>
 
 // Ambient capability support (Linux >= 4.3)
@@ -175,6 +175,7 @@ static void print_usage(const char *progname)
     printf("  -c, --config PATH          Configuration file path (default: /etc/linmon/linmon.conf)\n");
     printf("  -h, --help                 Show this help message\n");
     printf("  -v, --version              Show version information\n");
+    printf("      --print-log-rotation   Print internal or external and exit\n");
     printf("      --check-config         Validate configuration and exit\n");
     printf("\nConfiguration overrides (override config file):\n");
     printf("  --resolve-usernames BOOL   Enable/disable username resolution (true/false)\n");
@@ -608,150 +609,6 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
     return 0;
 }
 
-static int update_bpf_config(int config_map_fd, const struct linmon_config *config)
-{
-    struct {
-        __u32 min_uid;
-        __u32 max_uid;
-        __u8 capture_cmdline;
-        __u8 require_tty;
-        __u8 ignore_threads;
-    } bpf_config = {
-        .min_uid = config->min_uid,
-        // Convert legacy max_uid=0 to UID_NO_LIMIT (0xFFFFFFFF) for eBPF
-        .max_uid = (config->max_uid == 0) ? UID_NO_LIMIT : config->max_uid,
-        .capture_cmdline = config->capture_cmdline ? 1 : 0,
-        .require_tty = config->require_tty ? 1 : 0,
-        .ignore_threads = config->ignore_threads ? 1 : 0,
-    };
-    __u32 key = 0;
-
-    return bpf_map_update_elem(config_map_fd, &key, &bpf_config, BPF_ANY);
-}
-
-// Parse CIDR notation (e.g., "10.0.0.0/8") into network address and mask
-static int parse_cidr(const char *cidr_str, struct network_cidr *out)
-{
-    char ip_str[32];
-    char *slash;
-    int prefix_len;
-    struct in_addr addr;
-    __u32 mask;
-
-    // Make a copy to tokenize
-    strncpy(ip_str, cidr_str, sizeof(ip_str) - 1);
-    ip_str[sizeof(ip_str) - 1] = '\0';
-
-    // Find the slash
-    slash = strchr(ip_str, '/');
-    if (!slash) {
-        fprintf(stderr, "Invalid CIDR notation (missing /): %s\n", cidr_str);
-        return -1;
-    }
-
-    *slash = '\0';
-
-    // Parse prefix length with proper error handling
-    char *endptr;
-    long prefix_len_long = strtol(slash + 1, &endptr, 10);
-    if (*endptr != '\0' || prefix_len_long < 0 || prefix_len_long > 32) {
-        fprintf(stderr, "Invalid CIDR prefix length: %s (must be 0-32)\n", slash + 1);
-        return -1;
-    }
-    prefix_len = (int)prefix_len_long;
-
-    // Parse IP address
-    if (inet_pton(AF_INET, ip_str, &addr) != 1) {
-        fprintf(stderr, "Invalid IP address: %s\n", ip_str);
-        return -1;
-    }
-
-    // Calculate mask (in network byte order, then convert to host byte order)
-    // Handle edge cases: prefix_len=0 → mask=0, prefix_len=32 → mask=0xFFFFFFFF
-    if (prefix_len == 0) {
-        mask = 0;
-    } else if (prefix_len == 32) {
-        mask = 0xFFFFFFFF;  // Explicit to avoid UB from (32 - 32) = 0 bit shift
-    } else {
-        mask = htonl(~0U << (32 - prefix_len));
-    }
-
-    // Store in host byte order for eBPF comparison
-    out->addr = ntohl(addr.s_addr) & ntohl(mask);
-    out->mask = ntohl(mask);
-
-    return 0;
-}
-
-// Update network CIDR filtering map from config
-static int update_network_filters(int map_fd, const struct linmon_config *config)
-{
-    char *cidr_list, *cidr_token, *saveptr;
-    struct network_cidr cidr;
-    __u32 index = 0;
-    int err;
-
-    // Remove every previous slot first. Merely overwriting active indices leaves
-    // stale entries when a reload shortens or disables the CIDR list.
-    for (__u32 old_index = 0; old_index < 16; old_index++) {
-        if (bpf_map_delete_elem(map_fd, &old_index) != 0 && errno != ENOENT)
-            return -errno;
-    }
-
-    if (!config->ignore_networks || strlen(config->ignore_networks) == 0)
-        return 0;  // No networks to filter
-
-    // Make a copy of the string for tokenization
-    cidr_list = strdup(config->ignore_networks);
-    if (!cidr_list)
-        return -ENOMEM;
-
-    // Parse comma-separated CIDR blocks
-    cidr_token = strtok_r(cidr_list, ",", &saveptr);
-    while (cidr_token && index < 16) {  // Max 16 CIDR blocks (BPF map size limit)
-        // Trim whitespace
-        while (*cidr_token == ' ' || *cidr_token == '\t')
-            cidr_token++;
-
-        if (strlen(cidr_token) == 0) {
-            cidr_token = strtok_r(NULL, ",", &saveptr);
-            continue;
-        }
-
-        // Parse CIDR
-        err = parse_cidr(cidr_token, &cidr);
-        if (err) {
-            fprintf(stderr, "Skipping invalid CIDR: %s\n", cidr_token);
-            cidr_token = strtok_r(NULL, ",", &saveptr);
-            continue;
-        }
-
-        // Insert into BPF map
-        err = bpf_map_update_elem(map_fd, &index, &cidr, BPF_ANY);
-        if (err) {
-            fprintf(stderr, "Failed to update CIDR map at index %u: %d\n", index, err);
-            free(cidr_list);
-            return err;
-        }
-
-        index++;
-        cidr_token = strtok_r(NULL, ",", &saveptr);
-    }
-
-    free(cidr_list);
-
-    if (index > 0) {
-        printf("  Network CIDR filtering: %u block(s) loaded\n", index);
-    }
-
-    // Warn if user tried to configure more than the limit
-    if (cidr_token != NULL) {
-        fprintf(stderr, "Warning: Maximum 16 CIDR blocks supported. Additional entries ignored.\n");
-    }
-
-    return 0;
-}
-
 // Smart BPF program attachment with fallback
 // Tries tracepoint first, falls back to kprobe if tracepoint is blocked (RHEL 9)
 static struct bpf_link *attach_prog_with_fallback(
@@ -1170,12 +1027,14 @@ int main(int argc, char **argv)
     int err;
     int opt;
     bool check_config_only = false;
+    bool print_rotation = false;
 
     static struct option long_options[] = {
         {"config",  required_argument, 0, 'c'},
         {"help",    no_argument,       0, 'h'},
         {"version", no_argument,       0, 'v'},
         {"check-config", no_argument,  0, 1000},
+        {"print-log-rotation", no_argument, 0, 1001},
         {0, 0, 0, 0}
     };
 
@@ -1192,6 +1051,9 @@ int main(int argc, char **argv)
             printf("LinMon version %s\n", LINMON_VERSION);
             printf("eBPF-based system monitoring for Linux\n");
             return 0;
+        case 1001:
+            print_rotation = true;
+            break;
         case 1000:
             check_config_only = true;
             break;
@@ -1201,7 +1063,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (check_config_only) {
+    if (check_config_only || print_rotation) {
         struct linmon_config checked_config = {0};
         err = load_config(&checked_config, config_path);
         if (err) {
@@ -1209,8 +1071,11 @@ int main(int argc, char **argv)
             free_config(&checked_config);
             return 1;
         }
+        if (print_rotation)
+            puts(checked_config.log_rotate ? "internal" : "external");
+        else
+            printf("Configuration is valid: %s\n", config_path);
         free_config(&checked_config);
-        printf("Configuration is valid: %s\n", config_path);
         return 0;
     }
 

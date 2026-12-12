@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <syslog.h>
+#include <sys/wait.h>
 
 #include "logger.h"
 #include "json.h"
@@ -770,8 +771,12 @@ int logger_log_process_event(const struct process_event *event)
         fprintf(log_fp, ",\"cmdline\":\"%s\"", cmdline_escaped);
     }
 
-    if (event->type == EVENT_PROCESS_EXIT) {
-        fprintf(log_fp, ",\"exit_code\":%d", (int)event->exit_code);
+    bool exited_normally = event->type == EVENT_PROCESS_EXIT && WIFEXITED(event->exit_code);
+    bool exited_by_signal = event->type == EVENT_PROCESS_EXIT && WIFSIGNALED(event->exit_code);
+    if (exited_normally) {
+        fprintf(log_fp, ",\"exit_code\":%d", WEXITSTATUS(event->exit_code));
+    } else if (exited_by_signal) {
+        fprintf(log_fp, ",\"signal\":%d", WTERMSIG(event->exit_code));
     }
 
     // Log container info (sparse - only if in container)
@@ -900,10 +905,22 @@ int logger_log_process_event(const struct process_event *event)
         }
     } else if (need_syslog) {
         // Process exit - simpler format
-        snprintf(syslog_buf, sizeof(syslog_buf),
-                "%s: seq=%lu host=%s user=%s(%u) pid=%u exit_code=%d comm=%s",
-                event_type, seq, hostname, username, event->uid,
-                event->pid, (int)event->exit_code, event->comm);
+        if (exited_normally) {
+            snprintf(syslog_buf, sizeof(syslog_buf),
+                    "%s: seq=%lu host=%s user=%s(%u) pid=%u exit_code=%d comm=%s",
+                    event_type, seq, hostname, username, event->uid,
+                    event->pid, WEXITSTATUS(event->exit_code), event->comm);
+        } else if (exited_by_signal) {
+            snprintf(syslog_buf, sizeof(syslog_buf),
+                    "%s: seq=%lu host=%s user=%s(%u) pid=%u signal=%d comm=%s",
+                    event_type, seq, hostname, username, event->uid,
+                    event->pid, WTERMSIG(event->exit_code), event->comm);
+        } else {
+            snprintf(syslog_buf, sizeof(syslog_buf),
+                    "%s: seq=%lu host=%s user=%s(%u) pid=%u comm=%s",
+                    event_type, seq, hostname, username, event->uid,
+                    event->pid, event->comm);
+        }
     }
 
     pthread_mutex_unlock(&log_mutex);

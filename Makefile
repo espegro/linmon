@@ -22,7 +22,7 @@ CC := gcc
 # 2. Debian /usr/sbin/bpftool (Raspberry Pi OS)
 # 3. Ubuntu kernel-specific tools directories
 # 4. Generic /usr/lib search
-BPFTOOL := $(shell \
+BPFTOOL = $(shell \
     if command -v bpftool >/dev/null 2>&1 && bpftool version >/dev/null 2>&1; then \
         command -v bpftool; \
     elif [ -x /usr/sbin/bpftool ] && /usr/sbin/bpftool version >/dev/null 2>&1; then \
@@ -34,16 +34,6 @@ BPFTOOL := $(shell \
     else \
         echo ""; \
     fi)
-
-ifeq ($(BPFTOOL),)
-    $(error bpftool not found. Install: Ubuntu: apt install linux-tools-generic | RHEL: dnf install bpftool)
-endif
-
-# Verify bpftool works
-BPFTOOL_TEST := $(shell $(BPFTOOL) version >/dev/null 2>&1 && echo OK)
-ifneq ($(BPFTOOL_TEST),OK)
-    $(error bpftool found at $(BPFTOOL) but doesn't work. Check installation.)
-endif
 
 # Auto-detect architecture
 ARCH := $(shell uname -m)
@@ -90,7 +80,11 @@ $(BPF_OBJ_DIR)/%.bpf.o: $(BPF_DIR)/%.bpf.c $(BPF_DIR)/common.h $(BPF_DIR)/vmlinu
 
 # Generate BPF skeletons
 $(SRC_DIR)/%.skel.h: $(BPF_OBJ_DIR)/%.bpf.o
-	$(BPFTOOL) gen skeleton $< > $@
+	@tool="$(BPFTOOL)"; \
+	if [ -z "$$tool" ] || ! "$$tool" version >/dev/null 2>&1; then \
+		echo "A working bpftool is required to generate $@" >&2; exit 1; \
+	fi; \
+	"$$tool" gen skeleton $< > $@.tmp && mv $@.tmp $@
 
 # Compile daemon source files
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(BPF_SKELS) VERSION Makefile | $(OBJ_DIR)
@@ -115,6 +109,9 @@ $(TEST_BIN_DIR)/test_logger: $(TEST_DIR)/test_logger.c $(SRC_DIR)/json.c | $(TES
 
 $(TEST_BIN_DIR)/test_pkgcache: $(TEST_DIR)/test_pkgcache.c $(SRC_DIR)/pkgcache.c $(SRC_DIR)/utils.c | $(TEST_BIN_DIR)
 	$(CC) $(TEST_CFLAGS) $(filter %.c,$^) -lcap -o $@
+
+$(TEST_BIN_DIR)/test_monitor_config: $(TEST_DIR)/test_monitor_config.c $(SRC_DIR)/monitor_config.c $(SRC_DIR)/config.c $(SRC_DIR)/utils.c | $(TEST_BIN_DIR)
+	$(CC) $(TEST_CFLAGS) $(filter %.c,$^) -o $@
 
 # Compile test for config.c
 $(TEST_BIN_DIR)/test_config: $(TEST_DIR)/test_config.c $(SRC_DIR)/config.c $(SRC_DIR)/utils.c | $(TEST_BIN_DIR)
@@ -144,6 +141,7 @@ test: $(TEST_BINS)
 		echo ""; \
 		LINMON_TEST_MODE=1 $$test || exit 1; \
 	done
+	@bash $(TEST_DIR)/test_log_rotation_install.sh
 	@echo ""
 	@echo "=============================="
 	@echo "All tests passed!"
